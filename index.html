@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#191919">
+<meta name="description" content="Live engine data from the OBD-II IoT device">
+<title>OBD Live</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="app viz-root">
+  <header class="top">
+    <div class="brand">OBD Live</div>
+    <button class="conn" id="conn" aria-label="Connection status, open settings">
+      <span class="dot"></span><span id="connText">Starting…</span>
+    </button>
+  </header>
+
+  <main>
+    <!-- ============================================================ LIVE -->
+    <section class="view" id="view-live" aria-label="Live">
+      <div id="alerts" class="alerts" aria-live="polite"></div>
+      <div class="heroes">
+        <div class="card gauge"><div class="label">Engine speed</div><svg id="gRpm" viewBox="0 0 200 124" aria-hidden="true"></svg>
+          <div class="big" id="vRpm">—</div><div class="unit">rpm</div><div class="why" id="wRpm"></div></div>
+        <div class="card gauge"><div class="label">Speed</div><svg id="gSpeed" viewBox="0 0 200 124" aria-hidden="true"></svg>
+          <div class="big" id="vSpeed">—</div><div class="unit">km/h</div><div class="why" id="wSpeed"></div></div>
+      </div>
+      <div class="tiles" id="tiles"></div>
+      <p class="foot" id="liveFoot"></p>
+    </section>
+
+    <!-- ============================================================ TRENDS -->
+    <section class="view" id="view-trends" aria-label="Trends" hidden>
+      <div class="seg" role="radiogroup" aria-label="Time window">
+        <button role="radio" data-win="120" aria-checked="true">2 min</button>
+        <button role="radio" data-win="600" aria-checked="false">10 min</button>
+      </div>
+      <div id="charts"></div>
+      <p class="foot">Gaps are moments with no valid reading (timeout, malformed reply, device offline). They are never drawn as zero.</p>
+    </section>
+
+    <!-- ============================================================ TRIP -->
+    <section class="view" id="view-trip" aria-label="Trip" hidden>
+      <div class="card trip-hero"><div class="label">Distance</div><div class="big" id="tripDist">0.00</div><div class="unit">km</div></div>
+      <div class="tiles" id="tripTiles"></div>
+      <button class="btn" id="tripReset">Start new trip</button>
+      <p class="foot">Distance is integrated from the speed readings while this app is open; gaps in the data are not counted.</p>
+    </section>
+
+    <!-- ============================================================ SETTINGS -->
+    <section class="view" id="view-settings" aria-label="Settings" hidden>
+      <div class="card" id="deviceCard">
+        <div class="label">Device</div>
+        <label class="field">Device ID <span class="hint">12 hex characters, printed by the device at boot</span>
+          <input id="setId" inputmode="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="e.g. a1b2c3d4e5f6">
+        </label>
+        <label class="field">Broker (WebSocket URL)
+          <input id="setBroker" autocomplete="off" autocapitalize="none" spellcheck="false">
+        </label>
+        <label class="check"><input type="checkbox" id="setWake"> Keep screen on while the app is open</label>
+        <button class="btn" id="setSave">Save and connect</button>
+        <p class="err" id="setErr"></p>
+      </div>
+      <div class="card" id="wifiCard" hidden>
+        <div class="label">Cloud upload</div>
+        <p class="hint">The device can also send its data to the cloud (so you can watch the car from anywhere)
+          when it's in range of a Wi-Fi network with internet, e.g. a phone hotspot or your home Wi-Fi.</p>
+        <dl class="diag" id="wifiState"></dl>
+        <button class="btn secondary" id="wifiScan">Find networks</button>
+        <div class="netlist" id="wifiList"></div>
+        <label class="field">Network name
+          <input id="wifiSsid" autocomplete="off" autocapitalize="none" spellcheck="false">
+        </label>
+        <label class="field">Password
+          <input id="wifiPass" type="password" autocomplete="off">
+        </label>
+        <button class="btn" id="wifiSave">Save network</button>
+        <p class="err" id="wifiErr"></p>
+      </div>
+      <div class="card">
+        <div class="label">Diagnostics</div>
+        <dl class="diag" id="diag"></dl>
+      </div>
+      <div class="card">
+        <div class="label">Last data message</div>
+        <pre id="raw">—</pre>
+      </div>
+      <div class="card">
+        <div class="label">Events</div>
+        <div class="log" id="log"></div>
+      </div>
+      <p class="foot">OBD Live · reads standard OBD-II data only · IoT course project, Cairo University</p>
+    </section>
+  </main>
+
+  <nav class="tabs" aria-label="Sections">
+    <button data-view="live" aria-current="page"><svg viewBox="0 0 24 24"><path d="M4 17a8 8 0 1 1 16 0" /><path d="M12 17l4-5" /></svg>Live</button>
+    <button data-view="trends"><svg viewBox="0 0 24 24"><path d="M3 17l5-6 4 3 6-8 3 3" /></svg>Trends</button>
+    <button data-view="trip"><svg viewBox="0 0 24 24"><path d="M5 20V5h11l-2 4 2 4H5" /></svg>Trip</button>
+    <button data-view="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" /><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1" /></svg>Settings</button>
+  </nav>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

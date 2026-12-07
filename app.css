@@ -1,0 +1,155 @@
+/* OBD Live - phone-first styles. Light/dark follow the phone's setting. */
+.viz-root {
+  color-scheme: light;
+  --page: #f4f4f2;
+  --surface-1: #ffffff;
+  --surface-2: #f0f0ee;
+  --border: #e2e2de;
+  --grid: #ececea;
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --series-1: #257de0;
+  --track: #e6e6e3;
+  --good: #0aac23;
+  --warning: #fbb315;
+  --serious: #f18a59;
+  --critical: #dc3c3d;
+  --good-ink: #006c10;
+  --warn-ink: #8a5a00;
+  --critical-ink: #b3261e;
+  --warn-bg: #fff6dc;
+  --critical-bg: #fdeaea;
+}
+@media (prefers-color-scheme: dark) {
+  .viz-root {
+    color-scheme: dark;
+    --page: #111111;
+    --surface-1: #191919;
+    --surface-2: #222222;
+    --border: #2e2e2e;
+    --grid: #262626;
+    --text-primary: #efefef;
+    --text-secondary: #9c9c9c;
+    --series-1: #338ced;
+    --track: #2c2c2c;
+    --good-ink: #3fcf55;
+    --warn-ink: #fbc54a;
+    --critical-ink: #f07a7a;
+    --warn-bg: #2e2510;
+    --critical-bg: #351616;
+  }
+}
+
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; height: 100%; }
+body { font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overscroll-behavior: none; }
+button, input { font: inherit; color: inherit; }
+[hidden] { display: none !important; }
+
+.app { min-height: 100%; background: var(--page); color: var(--text-primary);
+       display: flex; flex-direction: column; }
+
+/* ---------------------------------------------------------------- header */
+.top { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; justify-content: space-between;
+       padding: calc(10px + env(safe-area-inset-top)) 16px 10px; background: var(--page);
+       border-bottom: 1px solid var(--border); }
+.brand { font-weight: 650; font-size: 17px; }
+.conn { display: inline-flex; align-items: center; gap: 7px; padding: 5px 12px; border-radius: 999px;
+        border: 1px solid var(--border); background: var(--surface-1); font-size: 13px; cursor: pointer; }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--text-secondary); flex: none; }
+.conn.good .dot { background: var(--good); }
+.conn.warn .dot { background: var(--warning); }
+.conn.bad .dot { background: var(--critical); }
+
+main { flex: 1; width: 100%; max-width: 720px; margin: 0 auto;
+       padding: 12px 12px calc(84px + env(safe-area-inset-bottom)); }
+.view { display: grid; gap: 12px; }
+
+/* ---------------------------------------------------------------- cards, gauges, tiles */
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 14px; padding: 12px 14px; }
+.label { color: var(--text-secondary); font-size: 13px; font-weight: 600; margin-bottom: 4px; }
+.heroes { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.gauge { display: grid; justify-items: center; text-align: center; padding-bottom: 10px; }
+.gauge .label { justify-self: start; }
+.gauge svg { width: 100%; max-width: 260px; height: auto; display: block; }
+.big { font-size: 40px; font-weight: 680; font-variant-numeric: tabular-nums; line-height: 1; }
+.gauge .big { margin-top: -52px; }
+.unit { color: var(--text-secondary); font-size: 13px; margin-top: 2px; }
+.why { font-size: 12px; color: var(--critical-ink); min-height: 16px; }
+.axis { fill: var(--text-secondary); font-size: 11px; }
+.gridline { stroke: var(--grid); stroke-width: 1; }
+
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; min-height: 78px; }
+.tile .k { color: var(--text-secondary); font-size: 12.5px; }
+.tile .v { font-size: 25px; font-weight: 620; font-variant-numeric: tabular-nums; }
+.tile .v small { font-size: 13px; font-weight: 400; color: var(--text-secondary); margin-left: 3px; }
+.tile.missing .v { color: var(--text-secondary); }
+.tile .why { min-height: 0; }
+
+/* ---------------------------------------------------------------- alerts (status colour + icon + label) */
+.alerts { display: grid; gap: 8px; }
+.alerts:empty { display: none; }
+.alert { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: 12px;
+         border: 1px solid var(--border); border-left-width: 5px; background: var(--surface-1); }
+.alert .ico { font-size: 17px; line-height: 1.2; flex: none; }
+.alert b { display: block; }
+.alert span { color: var(--text-secondary); font-size: 13px; }
+.alert.warning { border-left-color: var(--warning); background: var(--warn-bg); }
+.alert.warning b { color: var(--warn-ink); }
+.alert.critical { border-left-color: var(--critical); background: var(--critical-bg); }
+.alert.critical b { color: var(--critical-ink); }
+
+/* ---------------------------------------------------------------- trends */
+.seg { display: inline-flex; justify-self: start; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.seg button { border: 0; background: var(--surface-1); padding: 6px 14px; cursor: pointer; }
+.seg button[aria-checked="true"] { background: var(--text-primary); color: var(--surface-1); }
+#charts { display: grid; gap: 12px; }
+.chart { position: relative; }
+.chart svg { width: 100%; height: 150px; display: block; touch-action: pan-y; }
+.chart .now { float: right; font-variant-numeric: tabular-nums; color: var(--text-primary); font-weight: 600; }
+.tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
+       border-radius: 6px; padding: 3px 8px; font-size: 12px; white-space: nowrap; display: none;
+       box-shadow: 0 2px 8px rgba(0, 0, 0, .15); }
+
+/* ---------------------------------------------------------------- trip */
+.trip-hero { text-align: center; }
+.trip-hero .label { text-align: left; }
+.trip-hero .big { font-size: 52px; margin-top: 4px; }
+
+/* ---------------------------------------------------------------- settings */
+.field { display: grid; gap: 4px; margin: 10px 0; font-size: 14px; }
+.field .hint { color: var(--text-secondary); font-size: 12px; }
+.field input { padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2);
+               font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 15px; }
+.check { display: flex; gap: 8px; align-items: center; margin: 12px 0; font-size: 14px; }
+.check input { width: 18px; height: 18px; }
+.btn { width: 100%; padding: 12px; border-radius: 12px; border: 0; background: var(--series-1); color: #fff;
+       font-weight: 600; cursor: pointer; }
+.btn.secondary { background: var(--surface-2); color: var(--text-primary); border: 1px solid var(--border); margin-top: 10px; }
+.hint { color: var(--text-secondary); font-size: 13px; margin: 0 0 8px; }
+.netlist { display: grid; gap: 6px; margin-top: 8px; max-height: 240px; overflow-y: auto; }
+.netlist button { display: flex; justify-content: space-between; padding: 10px 12px; border-radius: 10px;
+                  border: 1px solid var(--border); background: var(--surface-2); cursor: pointer; text-align: left; }
+.netlist button span { color: var(--text-secondary); font-size: 13px; }
+.err { color: var(--critical-ink); font-size: 13px; margin: 6px 0 0; min-height: 1em; }
+.diag { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0; font-size: 13px; }
+.diag dt { color: var(--text-secondary); }
+.diag dd { margin: 0; font-variant-numeric: tabular-nums; word-break: break-word; }
+pre { margin: 0; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-all;
+      max-height: 200px; overflow: auto; }
+.log { font: 12px/1.5 ui-monospace, monospace; max-height: 200px; overflow: auto; color: var(--text-secondary); }
+.log b { color: var(--text-primary); font-weight: 400; }
+.foot { color: var(--text-secondary); font-size: 12px; margin: 0 4px; }
+
+/* ---------------------------------------------------------------- bottom tabs */
+.tabs { position: fixed; left: 0; right: 0; bottom: 0; z-index: 5; display: grid; grid-template-columns: repeat(4, 1fr);
+        background: var(--surface-1); border-top: 1px solid var(--border); padding-bottom: env(safe-area-inset-bottom); }
+.tabs button { border: 0; background: none; padding: 8px 0 9px; display: grid; justify-items: center; gap: 2px;
+               font-size: 11.5px; color: var(--text-secondary); cursor: pointer; }
+.tabs svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.tabs button[aria-current="page"] { color: var(--series-1); font-weight: 600; }
+
+@media (min-width: 720px) {
+  .tiles { grid-template-columns: repeat(4, 1fr); }
+}
