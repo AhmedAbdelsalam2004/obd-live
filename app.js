@@ -460,7 +460,9 @@ function setDl(el, rows) {
 }
 function cloudText(st) {
   if (!st) return "unknown";
-  return st.cloud ? `working (via ${st.wifi})` : st.wifiUp ? "internet OK, broker not connected" : st.wifi ? `no internet (${st.wifi} not in range)` : "off (no network set)";
+  const saved = st.nets ? st.nets.length : st.wifi ? 1 : 0;
+  return st.cloud ? `working (via ${st.wifi})` : st.wifiUp ? "internet OK, broker not connected"
+    : st.wifi ? `joining ${st.wifi}…` : saved ? "no saved network in range (data kept on the device)" : "off (no network saved)";
 }
 function renderDiag() {
   const ds = S.devStatus || {}, cs = S.cloudStatus || {}, d = S.data || {};
@@ -492,8 +494,11 @@ function renderDiag() {
   const near = MODE === "local" || ble.up;
   $("nearCard").hidden = !near;
   $("pinField").hidden = MODE === "local";
-  if (near) setDl($("wifiState"), [["Saved network", ds.wifi || "none"],
-    ["State", ds.wifiUp ? `connected · ${ds.ip} · ${ds.rssi} dBm` : ds.wifi ? "not connected" : "—"], ["Cloud upload", cloudText(S.devStatus)]]);
+  if (near) {
+    setDl($("wifiState"), [["Connected to", ds.wifiUp ? `${ds.wifi} · ${ds.rssi} dBm` : ds.wifi ? `trying ${ds.wifi}` : "none"],
+      ["Cloud upload", cloudText(S.devStatus)]]);
+    renderSavedNets(ds);
+  }
 }
 
 // ------------------------------------------------------------------ incoming messages (all transports)
@@ -511,7 +516,10 @@ function handle(sub, j, src) {
   S.msgCount++;
   if (sub === "status") {
     if (src === "cloud") {
-      if (!S.cloudStatus || S.cloudStatus.online !== j.online) log(j.online ? `device online in the cloud (${j.rssi} dBm)` : "device went offline (cloud)");
+      if (!S.cloudStatus || S.cloudStatus.online !== j.online) {
+        log(j.online ? `device online in the cloud (${j.rssi} dBm)` : "device went offline (cloud)");
+        if (j.online) setTimeout(() => histRequestCloud(true), 500);   // fetch what happened while it was offline
+      }
       S.cloudStatus = j;
     } else S.devStatus = j;
   } else if (sub === "info") {
@@ -549,7 +557,7 @@ function onMqttMessage(topic, buf) {
   const prefix = `obdiot/${settings.deviceId}/`;
   if (!topic.startsWith(prefix)) return;
   const sub = topic.slice(prefix.length), txt = buf.toString();
-  if (!txt) return;                           // empty retained message = cleared
+  if (!txt || sub === "cmd") return;          // cmd = requests from phones (ours included)                           // empty retained message = cleared
   let j; try { j = JSON.parse(txt); } catch { log(`bad JSON on ${sub}`); return; }
   handle(sub, j, "cloud");
 }
@@ -570,7 +578,10 @@ async function connectCloud() {
     clientId: "obdlive-" + Math.random().toString(16).slice(2, 10),
     reconnectPeriod: 3000, connectTimeout: 10000, keepalive: 30, clean: true,
   });
-  c.on("connect", () => { S.netUp = true; S.connecting = false; c.subscribe(`obdiot/${id}/#`); log("connected to broker"); });
+  c.on("connect", () => {
+    S.netUp = true; S.connecting = false; c.subscribe(`obdiot/${id}/#`); log("connected to broker");
+    setTimeout(() => histRequestCloud(true), 1500);   // after the retained status says whether the device is online
+  });
   c.on("reconnect", () => { S.connecting = true; });
   c.on("close", () => { if (S.netUp) log("broker connection lost"); S.netUp = false; });
   c.on("offline", () => { S.connecting = false; });
@@ -762,6 +773,7 @@ function pin() {
 async function deviceCmd(cmd, args) {   // -> resolves on success, throws with the device's message
   if (MODE === "local") {
     if (cmd === "wifi") return api("api/wifi", { method: "POST", body: new URLSearchParams({ ssid: args[0], pass: args[1] }) });
+    if (cmd === "wifidel" || cmd === "wifitop") return api(`api/wifi/${cmd.slice(4)}`, { method: "POST", body: new URLSearchParams({ ssid: args[0] }) });
     if (cmd === "reset") return api("api/baseline/reset", { method: "POST" });
   }
   const p = pin();
@@ -769,6 +781,44 @@ async function deviceCmd(cmd, args) {   // -> resolves on success, throws with t
   if (!a.ok) throw new Error(a.err || "refused");
   if (settings.pin !== p) { settings.pin = p; saveSettings(); }
   return a;
+}
+
+// Saved networks, in the order the device prefers them (when several are in range).
+let savedKey = "";
+function renderSavedNets(ds) {
+  const nets = ds.nets || (ds.wifi ? [{ ssid: ds.wifi }] : []);
+  const key = JSON.stringify([nets, ds.wifiUp && ds.wifi]);
+  if (key === savedKey) return;   // re-rendering every status message would eat button taps
+  savedKey = key;
+  const box = $("wifiSaved");
+  box.innerHTML = nets.length ? "" : `<p class="hint">No networks saved: add the driver's phone hotspot and/or your home Wi-Fi below.</p>`;
+  nets.forEach((n, i) => {
+    const row = document.createElement("div");
+    row.className = "saved";
+    row.innerHTML = `<span class="n"></span><span class="s"></span><span class="b"></span>`;
+    row.querySelector(".n").textContent = `${i + 1}. ${n.ssid}`;
+    row.querySelector(".s").textContent = n.builtin ? "built into the firmware" : ds.wifiUp && ds.wifi === n.ssid ? "● in use" : "";
+    if (!n.builtin) {
+      const mk = (txt, cmd, label) => {
+        const b = document.createElement("button");
+        b.className = "btn secondary small"; b.textContent = txt; b.setAttribute("aria-label", `${label} ${n.ssid}`);
+        b.addEventListener("click", async () => {
+          if (cmd === "wifidel" && !confirm(`Forget "${n.ssid}"? The device stops using it for cloud upload.`)) return;
+          $("wifiErr").textContent = "";
+          try {
+            await deviceCmd(cmd, [n.ssid]);
+            const list = (S.devStatus.nets || []).filter(x => x.ssid !== n.ssid);   // show it now; the device confirms in its next status
+            S.devStatus.nets = cmd === "wifidel" ? list : [n, ...list];
+            renderDiag();
+          } catch (e) { $("wifiErr").textContent = e.message; }
+        });
+        row.querySelector(".b").appendChild(b);
+      };
+      if (i > 0) mk("Prefer", "wifitop", "Prefer");
+      mk("Forget", "wifidel", "Forget");
+    }
+    box.appendChild(row);
+  });
 }
 
 $("wifiScan").addEventListener("click", async () => {
@@ -805,8 +855,15 @@ $("wifiSave").addEventListener("click", async () => {
   try {
     await deviceCmd("wifi", [ssid, pass]);
     $("wifiPass").value = "";
-    log(`device will use "${ssid}" for cloud upload`);
-    alert(`Saved. The device is joining "${ssid}".` + (MODE === "local" ? " Your phone may drop off the device's Wi-Fi for a few seconds and reconnect." : ""));
+    $("wifiSsid").value = "";
+    log(`"${ssid}" saved for cloud upload`);
+    if (S.devStatus) {
+      const list = S.devStatus.nets || [];
+      if (!list.some(x => x.ssid === ssid)) S.devStatus.nets = [...list.filter(x => !x.builtin), { ssid }];
+      renderDiag();
+    }
+    alert(`Saved "${ssid}". The device uses it whenever it's in range and no network higher in the list is.` +
+      (MODE === "local" ? " Your phone may drop off the device's Wi-Fi for a few seconds when the device joins a network." : ""));
   } catch (e) { $("wifiErr").textContent = "Saving failed: " + e.message; }
 });
 $("baseReset").addEventListener("click", async () => {
@@ -858,13 +915,27 @@ function histMerge(p) {
   add(h.ev, p.ev); add(h.dr, p.dr);
   if (h.ev.length > HIST_MAX_EV) h.ev.splice(0, h.ev.length - HIST_MAX_EV);
   if (h.dr.length > HIST_MAX_DR) h.dr.splice(0, h.dr.length - HIST_MAX_DR);
-  if (!p.live && isNum(p.last)) { h.last = Math.max(h.last, p.last); if (!p.more) h.syncedAt = Date.now(); }
+  if (!p.live && isNum(p.last)) {
+    // a page continues from `since`: complete up to `last` only if we already had everything up to `since`
+    // (cloud pages can be answers to another phone's request)
+    if (!isNum(p.since) || p.since <= h.last) { h.last = Math.max(h.last, p.last); if (!p.more) h.syncedAt = Date.now(); }
+  }
   else for (const r of [...(p.ev || []), ...(p.dr || [])].sort((a, b) => a.s - b.s)) if (r.s === h.last + 1) h.last = r.s;  // gap: next sync fills it
   for (const e of p.live ? p.ev || [] : []) logHistEvent(e);
+  if (p.live && isNum(p.seq) && p.seq > h.last) histRequestCloud();   // missed something: fetch the gap
   fixTimes(h); histSave();
   if (!document.hidden && currentView === "history") renderHistory();
 }
 function logHistEvent(e) { const [, txt] = eventText(e); log(txt); }
+// Over the cloud: ask the device for records newer than ours (it answers on .../hist in pages).
+// Bluetooth does the same when it's connected, so skip the cloud then.
+let histCloudAt = 0;
+function histRequestCloud(force) {
+  if (!S.net || !S.netUp || MODE !== "cloud" || ble.up || !settings.deviceId) return;
+  if (!force && Date.now() - histCloudAt < 30000) return;
+  histCloudAt = Date.now();
+  S.net.publish(`obdiot/${settings.deviceId}/cmd`, `hist\n${histLoad().last}`);
+}
 async function localHistSync() {
   try {
     await api("api/time", { method: "POST", body: new URLSearchParams({ t: Math.floor(Date.now() / 1000) }) });

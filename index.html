@@ -134,9 +134,14 @@
           <input id="pin" type="password" autocomplete="off">
         </label>
         <div class="sublabel">Cloud upload</div>
-        <p class="hint">The device can also send its data to the cloud (watch the car from anywhere) when it's in range of a
-          Wi-Fi network with internet, e.g. a phone hotspot or your home Wi-Fi.</p>
+        <p class="hint">The device sends its data to the cloud (watch the car from anywhere) whenever it's in range of a
+          saved Wi-Fi network with internet: e.g. the driver's phone hotspot and your home Wi-Fi. Up to 5; when several
+          are in range it uses the highest one in the list. Without internet nothing is lost: the history stays on the
+          device and comes through later.</p>
         <dl class="diag" id="wifiState"></dl>
+        <div class="sublabel sm">Saved networks</div>
+        <div id="wifiSaved"></div>
+        <div class="sublabel sm">Add a network</div>
         <button class="btn secondary" id="wifiScan">Find networks</button>
         <div class="netlist" id="wifiList"></div>
         <label class="field">Network name
@@ -145,7 +150,7 @@
         <label class="field">Password
           <input id="wifiPass" type="password" autocomplete="off">
         </label>
-        <button class="btn" id="wifiSave">Save network</button>
+        <button class="btn" id="wifiSave">Add network</button>
         <p class="err" id="wifiErr"></p>
         <div class="sublabel">Learning</div>
         <p class="hint">The device learns what's normal for this car (per VIN). Start over after repairs or when moving
