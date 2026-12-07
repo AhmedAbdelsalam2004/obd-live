@@ -4,13 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#191919">
-<meta name="description" content="Live engine data from the OBD-II IoT device">
+<meta name="description" content="Car health and live engine data from the OBD-II IoT device">
 <title>OBD Live</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -23,9 +21,34 @@
   </header>
 
   <main>
-    <!-- ============================================================ LIVE -->
-    <section class="view" id="view-live" aria-label="Live">
+    <!-- ============================================================ HEALTH (home) -->
+    <section class="view" id="view-health" aria-label="Health">
+      <div class="card connect" id="connectCard" hidden>
+        <div class="label">Connect to your OBD device</div>
+        <p class="hint" id="connectHint">Near the car: connect over Bluetooth. Your phone keeps its normal Wi-Fi and mobile data.</p>
+        <button class="btn" id="bleConnect1">Connect via Bluetooth</button>
+      </div>
+      <div id="connAlerts" class="alerts" aria-live="polite"></div>
+      <div class="card health">
+        <div class="label">Car health</div>
+        <div class="score-row">
+          <div class="score"><span class="big" id="hScore">—</span><span class="unit">/ 100</span></div>
+          <div class="score-state" id="hState">Waiting for the car…</div>
+        </div>
+        <div class="subs" id="hSubs"></div>
+      </div>
       <div id="alerts" class="alerts" aria-live="polite"></div>
+      <div class="card learn">
+        <div class="label">Learning this car</div>
+        <div class="bar" role="progressbar" aria-label="Learning progress" aria-valuemin="0" aria-valuemax="100" id="lBar"><i></i></div>
+        <p class="hint" id="lText">—</p>
+      </div>
+      <p class="foot">Health and alerts are worked out on the device itself from the car's live data and trouble codes,
+        so the phone only displays them. Read-only: nothing is ever sent to the car's systems.</p>
+    </section>
+
+    <!-- ============================================================ LIVE -->
+    <section class="view" id="view-live" aria-label="Live" hidden>
       <div class="heroes">
         <div class="card gauge"><div class="label">Engine speed</div><svg id="gRpm" viewBox="0 0 200 124" aria-hidden="true"></svg>
           <div class="big" id="vRpm">—</div><div class="unit">rpm</div><div class="why" id="wRpm"></div></div>
@@ -33,17 +56,26 @@
           <div class="big" id="vSpeed">—</div><div class="unit">km/h</div><div class="why" id="wSpeed"></div></div>
       </div>
       <div class="tiles" id="tiles"></div>
+      <details class="card trends" id="trendsBox">
+        <summary>Trends</summary>
+        <div class="seg" role="radiogroup" aria-label="Time window">
+          <button role="radio" data-win="120" aria-checked="true">2 min</button>
+          <button role="radio" data-win="600" aria-checked="false">10 min</button>
+        </div>
+        <div id="charts"></div>
+        <p class="foot">Gaps are moments with no valid reading (timeout, malformed reply, device offline). They are never drawn as zero.</p>
+      </details>
       <p class="foot" id="liveFoot"></p>
     </section>
 
-    <!-- ============================================================ TRENDS -->
-    <section class="view" id="view-trends" aria-label="Trends" hidden>
-      <div class="seg" role="radiogroup" aria-label="Time window">
-        <button role="radio" data-win="120" aria-checked="true">2 min</button>
-        <button role="radio" data-win="600" aria-checked="false">10 min</button>
-      </div>
-      <div id="charts"></div>
-      <p class="foot">Gaps are moments with no valid reading (timeout, malformed reply, device offline). They are never drawn as zero.</p>
+    <!-- ============================================================ CODES -->
+    <section class="view" id="view-codes" aria-label="Trouble codes" hidden>
+      <div class="card mil" id="milCard"></div>
+      <div class="card"><div class="label">Stored codes <span class="hint" id="storedWhen"></span></div><div id="storedList" class="codes"></div></div>
+      <div class="card"><div class="label">Pending codes <span class="hint">seen once, being confirmed</span></div><div id="pendingList" class="codes"></div></div>
+      <div class="card"><div class="label">Vehicle</div><dl class="diag" id="vehicle"></dl></div>
+      <p class="foot">Codes are read from every engine-related computer that answers, every 10 s. This app only reads codes;
+        clearing them is left to a workshop (read-only by design).</p>
     </section>
 
     <!-- ============================================================ TRIP -->
@@ -56,8 +88,17 @@
 
     <!-- ============================================================ SETTINGS -->
     <section class="view" id="view-settings" aria-label="Settings" hidden>
+      <div class="card" id="bleCard" hidden>
+        <div class="label">Bluetooth</div>
+        <dl class="diag" id="bleState"></dl>
+        <button class="btn" id="bleConnect2">Connect via Bluetooth</button>
+        <button class="btn secondary" id="bleForget" hidden>Disconnect</button>
+        <p class="hint" id="bleHint"></p>
+      </div>
       <div class="card" id="deviceCard">
-        <div class="label">Device</div>
+        <div class="label">Watch over the internet</div>
+        <p class="hint">Filled in automatically after the first Bluetooth connection. The device uploads when it has a
+          Wi-Fi network with internet (set below while connected).</p>
         <label class="field">Device ID <span class="hint">12 hex characters, printed by the device at boot</span>
           <input id="setId" inputmode="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="e.g. a1b2c3d4e5f6">
         </label>
@@ -68,10 +109,14 @@
         <button class="btn" id="setSave">Save and connect</button>
         <p class="err" id="setErr"></p>
       </div>
-      <div class="card" id="wifiCard" hidden>
-        <div class="label">Cloud upload</div>
-        <p class="hint">The device can also send its data to the cloud (so you can watch the car from anywhere)
-          when it's in range of a Wi-Fi network with internet, e.g. a phone hotspot or your home Wi-Fi.</p>
+      <div class="card" id="nearCard" hidden>
+        <div class="label">Device settings</div>
+        <label class="field" id="pinField">Device password <span class="hint">the device's own Wi-Fi password (AP_PASS in its secrets.h)</span>
+          <input id="pin" type="password" autocomplete="off">
+        </label>
+        <div class="sublabel">Cloud upload</div>
+        <p class="hint">The device can also send its data to the cloud (watch the car from anywhere) when it's in range of a
+          Wi-Fi network with internet, e.g. a phone hotspot or your home Wi-Fi.</p>
         <dl class="diag" id="wifiState"></dl>
         <button class="btn secondary" id="wifiScan">Find networks</button>
         <div class="netlist" id="wifiList"></div>
@@ -83,6 +128,11 @@
         </label>
         <button class="btn" id="wifiSave">Save network</button>
         <p class="err" id="wifiErr"></p>
+        <div class="sublabel">Learning</div>
+        <p class="hint">The device learns what's normal for this car (per VIN). Start over after repairs or when moving
+          the device to another car without a VIN.</p>
+        <button class="btn secondary" id="baseReset">Forget what was learned</button>
+        <p class="err" id="baseErr"></p>
       </div>
       <div class="card">
         <div class="label">Diagnostics</div>
@@ -101,12 +151,14 @@
   </main>
 
   <nav class="tabs" aria-label="Sections">
-    <button data-view="live" aria-current="page"><svg viewBox="0 0 24 24"><path d="M4 17a8 8 0 1 1 16 0" /><path d="M12 17l4-5" /></svg>Live</button>
-    <button data-view="trends"><svg viewBox="0 0 24 24"><path d="M3 17l5-6 4 3 6-8 3 3" /></svg>Trends</button>
+    <button data-view="health" aria-current="page"><svg viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z" /></svg>Health</button>
+    <button data-view="live"><svg viewBox="0 0 24 24"><path d="M4 17a8 8 0 1 1 16 0" /><path d="M12 17l4-5" /></svg>Live</button>
+    <button data-view="codes"><svg viewBox="0 0 24 24"><path d="M5 19h14L12 5z" /><path d="M12 11v3M12 16.5v.5" /></svg>Codes<span class="badge" id="codeBadge" hidden></span></button>
     <button data-view="trip"><svg viewBox="0 0 24 24"><path d="M5 20V5h11l-2 4 2 4H5" /></svg>Trip</button>
     <button data-view="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" /><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1" /></svg>Settings</button>
   </nav>
 </div>
+<script src="dtc.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

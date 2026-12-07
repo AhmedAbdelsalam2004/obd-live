@@ -1,14 +1,15 @@
 /*
- * OBD Live - phone app for the OBD-II IoT device.
+ * OBD Live - phone/desktop app for the OBD-II IoT device. Display only: health scores, alerts
+ * and trouble-code analysis are computed on the device (firmware diag.cpp).
  *
- * Two ways to get data, picked automatically:
- *   local  the page was served by the device itself (phone on its Wi-Fi "OBD-XXXXXX",
- *          http://192.168.4.1): live data over the device's WebSocket /ws, no internet needed
- *   cloud  the page is hosted elsewhere (HTTPS): MQTT over WebSocket, topics obdiot/<id>/#
- * Both carry the same status/info/data payloads. The app shows:
- *   Live     gauges + tiles + alerts      Trends  last 2/10 min per value
- *   Trip     distance, times, maxima      Settings device id, broker, diagnostics
- * Payload contract: see src/obd_client/telemetry.h in the firmware.
+ * Ways to get data (all carry the same status/info/data payloads, see telemetry.h):
+ *   ble    Bluetooth LE (Web Bluetooth, Chrome/Edge on Android, Windows, Linux). Phone keeps its
+ *          own internet. Preferred whenever its data is fresh.
+ *   cloud  MQTT over WebSocket, topics obdiot/<id>/# (watch from anywhere). The device id is
+ *          filled in automatically by the first Bluetooth connection.
+ *   local  page served by the device itself (phone on its Wi-Fi "OBD-XXXXXX", http://192.168.4.1):
+ *          WebSocket /ws. Fallback for browsers without Web Bluetooth.
+ * Tabs: Health (home) · Live (gauges, tiles, trends) · Codes · Trip · Settings
  */
 "use strict";
 
@@ -16,18 +17,28 @@ const DEFAULT_BROKER = "wss://broker.hivemq.com:8884/mqtt";
 const STALE_S = 3;            // data older than this is "delayed"
 const HIST_S = 600;           // keep 10 min of history for the trend charts
 const MAX_TRIP_GAP_S = 5;     // don't integrate distance across gaps longer than this
+const BLE_UUID = {
+  svc: "0bd10001-5a1e-4c0d-9b3e-0b0d11ae0001",
+  tx: "0bd10002-5a1e-4c0d-9b3e-0b0d11ae0001",   // notify: device -> app
+  rx: "0bd10003-5a1e-4c0d-9b3e-0b0d11ae0001",   // write: commands
+};
 const $ = id => document.getElementById(id);
 
 const LABELS = {
   rpm: "Engine speed", speed: "Speed", throttle: "Throttle", load: "Engine load", maf: "Air flow (MAF)",
   map: "Manifold pressure", timing: "Timing advance", coolant: "Coolant", iat: "Intake air", oil: "Oil temp",
   volts: "Voltage", fuel: "Fuel level", runtime: "Engine run time", baro: "Barometric", ambient: "Outside air",
+  stft: "Fuel trim (short)", ltft: "Fuel trim (long)",
 };
+const SUB_LABEL = { cool: "Cooling", chg: "Charging", fuel: "Fuel & air", ign: "Ignition & idle" };
+const FEAT_LABEL = { idle_rpm: "Idle speed", idle_rough: "Idle smoothness", idle_trim: "Fuel trim at idle",
+  cruise_trim: "Fuel trim when cruising", volts: "Charging voltage", coolant: "Warm engine temperature" };
 const unitText = u => (u === "C" ? "°C" : u);
 const isNum = v => typeof v === "number" && isFinite(v);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
 // ------------------------------------------------------------------ settings
-const settings = Object.assign({ deviceId: "", broker: DEFAULT_BROKER, wake: true },
+const settings = Object.assign({ deviceId: "", broker: DEFAULT_BROKER, wake: true, bleName: "", pin: "" },
   JSON.parse(localStorage.getItem("obdlive.settings") || "{}"));
 const urlId = new URLSearchParams(location.search).get("id");
 if (urlId && /^[0-9a-f]{12}$/i.test(urlId)) settings.deviceId = urlId.toLowerCase();
@@ -35,18 +46,20 @@ const saveSettings = () => localStorage.setItem("obdlive.settings", JSON.stringi
 saveSettings();
 
 // ------------------------------------------------------------------ state
-let MODE = "cloud";   // "local" | "cloud", decided at start
+let MODE = "cloud";   // "local" (page served by the device) | "cloud" (hosted copy, + Bluetooth)
 const S = {
-  client: null, brokerUp: false, connecting: false,
-  status: null,       // last /status payload
-  info: null,         // last /info payload {ecu, pids:[{key,pid,unit}]}
-  data: null,         // last /data payload
-  dataAt: 0,          // Date.now() when it arrived
-  msgCount: 0,
-  lastLink: null,
-  lastUp: null,       // device uptime of the previous data message (for trip integration)
+  net: null, netUp: false, connecting: false,   // MQTT client, or the local WebSocket
+  devStatus: null,    // status from the device directly (BLE / local): Wi-Fi, phones, cloud
+  cloudStatus: null,  // retained status on the broker (online / last will)
+  info: null,         // {ecu, vin, pids:[{key,pid,unit}]}
+  data: null, dataAt: 0, dataSrc: "",
+  srcAt: { ble: 0, cloud: 0, local: 0 },
+  msgCount: 0, lastLink: null, lastUp: null,
+  lastDtc: null, lastDtcAt: 0,
 };
 const hist = {};      // key -> [{t, v, why}]
+const fresh = t => t && (Date.now() - t) / 1000 <= STALE_S;
+const dataFresh = () => S.data && fresh(S.dataAt);
 
 function log(msg) {
   const el = $("log"), row = document.createElement("div");
@@ -64,7 +77,7 @@ let tripSavedAt = 0;
 function updateTrip(d) {
   const up = isNum(d.up) ? d.up : null;
   const dt = up != null && S.lastUp != null ? up - S.lastUp : 0;
-  S.lastUp = up;
+  if (up != null && (S.lastUp == null || up > S.lastUp)) S.lastUp = up;
   if (dt > 0 && dt <= MAX_TRIP_GAP_S && isNum(d.speed)) {
     trip.distKm += d.speed * dt / 3600;
     if (d.speed > 2) trip.movingS += dt;
@@ -127,10 +140,11 @@ function drawGauge(key, v) {
   $(g.el).innerHTML = s;
 }
 
-// ------------------------------------------------------------------ tiles (built from /info)
+// ------------------------------------------------------------------ tiles (built from info)
 function fmt(key, unit, v) {
   if (!isNum(v)) return "—";
   if (key === "maf" || key === "volts") return v.toFixed(2);
+  if (key === "stft" || key === "ltft") return (v > 0 ? "+" : "") + v.toFixed(1);
   if (unit === "%") return v.toFixed(0);
   return Math.round(v).toString();
 }
@@ -141,11 +155,11 @@ function buildTiles() {
   buildCharts();
 }
 function renderLive() {
-  const d = S.data, fresh = d && (Date.now() - S.dataAt) / 1000 <= STALE_S;
+  const d = S.data, ok = dataFresh();
   const err = (d && d.err) || {};
-  const reason = k => !d ? "waiting for data" : !fresh ? "data delayed" : err[k] || (k in d ? "no reading" : "not supported");
+  const reason = k => !d ? "waiting for data" : !ok ? "data delayed" : err[k] || (k in d ? "no reading" : "not supported");
   for (const k of ["rpm", "speed"]) {
-    const v = d && fresh && isNum(d[k]) ? d[k] : null;
+    const v = d && ok && isNum(d[k]) ? d[k] : null;
     drawGauge(k, v);
     const K = k === "rpm" ? "Rpm" : "Speed";
     $("v" + K).textContent = v == null ? "—" : Math.round(v);
@@ -153,59 +167,187 @@ function renderLive() {
   }
   for (const p of (S.info ? S.info.pids : [])) {
     const t = $("t_" + p.key); if (!t) continue;
-    const v = d && fresh && isNum(d[p.key]) ? d[p.key] : null;
+    const v = d && ok && isNum(d[p.key]) ? d[p.key] : null;
     t.classList.toggle("missing", v == null);
     t.querySelector(".v span").textContent = fmt(p.key, p.unit, v);
     t.querySelector(".why").textContent = v == null ? `⚠ ${reason(p.key)}` : "";
   }
   $("liveFoot").textContent = S.info ? `ECU ${S.info.ecu} · ${S.info.pids.length} values supported by this car` : "";
+  if ($("trendsBox").open) charts.forEach(drawChart);
 }
 
-// ------------------------------------------------------------------ alerts (status colour + icon + label, never colour alone)
+// ------------------------------------------------------------------ alerts
+// Car alerts come from the device (diag.alerts); the app adds only connection-level ones.
+// Status colour always comes with an icon and a word (never colour alone).
+const LEVEL = { 1: ["advisory", "ℹ️", "Advisory"], 2: ["serious", "⚠️", "Warning"], 3: ["critical", "⛔", "Critical"] };
+const n1 = v => (+v).toFixed(1), n0 = v => Math.round(+v);
+
+function deviceAlertText(a) {
+  const v = a.v, x = a.x;
+  switch (a.id) {
+    case "cool_hot":
+      return a.sev >= 3 ? ["Engine overheating", `Coolant ${n0(v)} °C. Stop somewhere safe and switch the engine off. Don't open the radiator cap while hot.`]
+        : a.sev === 2 ? ["Coolant too hot", `${n0(v)} °C (normal is about 90 °C). Check the coolant level when cold and whether the radiator fan runs.`]
+        : ["Engine running warm", `${n0(v)} °C, above the usual ~90 °C. Keep an eye on it.`];
+    case "cool_thermo":
+      return ["Engine not reaching normal temperature", `${n0(v)} °C after warming up. Usually a thermostat stuck open: more fuel use, weaker heater.`];
+    case "chg_low":
+      return a.sev >= 3 ? ["Battery not being charged", `${n1(v)} V with the engine running (normal 13.5–14.7 V). The car runs on the battery alone and may stall. Have the alternator checked now.`]
+        : ["Charging voltage low", `${n1(v)} V with the engine running (normal 13.5–14.7 V). Alternator or its belt may be weak.`];
+    case "chg_high":
+      return ["Charging voltage too high", `${n1(v)} V. A faulty voltage regulator can damage the battery and electronics.`];
+    case "bat_low":
+      return ["Battery low", `${n1(v)} V with the engine off. It may not start next time.`];
+    case "trim_lean":
+      return ["Engine running lean", `The engine computer is adding ${n0(v)} % extra fuel to compensate. ` +
+        (x === "idle" ? "Worse at idle: typical of an air (vacuum) leak." : x === "load" ? "Worse under load: typical of weak fuel delivery or a dirty air-flow sensor." : "Air leak, fuel delivery or air-flow sensor.")];
+    case "trim_rich":
+      return ["Engine running rich", `The engine computer is removing ${n0(Math.abs(v))} % fuel. Possible leaking injector, high fuel pressure or a faulty sensor.`];
+    case "idle_rough":
+      return [a.sev >= 2 ? "Rough idle" : "Slightly uneven idle", `Engine speed varies by about ±${n0(v)} rpm at idle. Typical of a misfire: spark plug, ignition coil or injector.`];
+    case "stuck":
+      return [`${(x || "sensor").toUpperCase()} sensor reading frozen`, "It has shown exactly the same value for a minute while the engine speed changed: sensor or wiring fault."];
+    case "dtc_stored":
+      return ["Check-engine codes stored", `${n0(v)} code(s). See the Codes tab for what they mean.`];
+    case "dtc_pending":
+      return ["Possible fault being confirmed", `${n0(v)} pending code(s): the engine computer saw a problem once and is watching it. See the Codes tab.`];
+    case "anom":
+      return ["Unusual for this car", `${FEAT_LABEL[x] || x} is ${v > 0 ? "higher" : "lower"} than this car normally shows (${n1(Math.abs(v))}× its usual spread). Not a fault yet: an early warning.`];
+  }
+  return [a.id, ""];
+}
+
 let lastAlertsKey = "";
 function computeAlerts() {
-  const A = [], add = (lvl, title, text) => A.push({ lvl, title, text });
-  if (!settings.deviceId) { add("warning", "No device set up", "Enter your device ID in Settings."); return A; }
+  const A = [], add = (cls, ico, tag, title, text) => A.push({ cls, ico, tag, title, text });
+  const conn = (cls, title, text) => A.push({ conn: true, cls, ico: cls === "critical" ? "⛔" : "⚠️", tag: cls === "critical" ? "Critical" : "Connection", title, text });
   const age = S.dataAt ? (Date.now() - S.dataAt) / 1000 : null;
-  if (!S.brokerUp) {
-    if (MODE === "local") add("warning", "Not connected to the device", "Is the phone still on the device's Wi-Fi?");
-    else add("warning", "Not connected to the server", "Waiting for an internet connection…");
-  }
-  else if (S.status && S.status.online === false) add("critical", "Device offline", "The OBD device lost power or Wi-Fi.");
-  else if (age == null) add("warning", "Waiting for data", "Connected. No data from the device yet.");
-  else if (age > STALE_S) add("warning", "Data delayed", `Last update ${Math.round(age)} s ago.`);
   const d = S.data;
-  if (!d || age == null || age > STALE_S) return A;
-  if (d.link !== "POLLING") add("critical", "No data from the car", "The device is online but the car's computer isn't answering. Is the ignition on?");
-  if (isNum(d.coolant) && d.coolant >= 105) add("critical", "Engine overheating", `Coolant ${Math.round(d.coolant)} °C. Stop safely and let the engine cool.`);
-  else if (isNum(d.coolant) && d.coolant >= 100) add("warning", "Coolant hot", `Coolant ${Math.round(d.coolant)} °C.`);
-  if (isNum(d.volts) && isNum(d.rpm) && d.rpm > 400 && d.volts < 12.8)
-    add("warning", "Battery not charging", `${d.volts.toFixed(1)} V with the engine running (normal 13.5–14.7 V).`);
-  if (isNum(d.volts) && d.volts > 15.0) add("warning", "Charging voltage high", `${d.volts.toFixed(1)} V.`);
-  if (isNum(d.fuel) && d.fuel < 10) add("warning", "Fuel low", `${Math.round(d.fuel)} % left.`);
-  if (isNum(d.rpm) && d.rpm > 6000) add("warning", "High engine speed", `${Math.round(d.rpm)} rpm.`);
+  if (dataFresh()) {
+    if (d.link !== "POLLING") conn("critical", "No data from the car", "The device is on but the car's computer isn't answering. Is the ignition on?");
+  } else if (MODE === "local" && !S.netUp) {
+    conn("warning", "Not connected to the device", "Is the phone still on the device's Wi-Fi?");
+  } else if (!ble.up && !S.netUp) {
+    if (settings.deviceId || ble.device) conn("warning", "Not connected", ble.device ? "Bluetooth out of range and no internet connection." : "Waiting for an internet connection…");
+  } else if (!ble.up && S.cloudStatus && S.cloudStatus.online === false) {
+    conn("critical", "Device offline", "The OBD device lost power or its internet connection.");
+  } else if (age == null) {
+    conn("warning", "Waiting for data", "Connected. No data from the device yet.");
+  } else {
+    conn("warning", "Data delayed", `Last update ${Math.round(age)} s ago.`);
+  }
+  if (!dataFresh()) return A;
+  const al = (d.diag && d.diag.alerts) || [];
+  for (const a of [...al].sort((p, q) => q.sev - p.sev)) {
+    const [cls, ico, tag] = LEVEL[a.sev] || LEVEL[1];
+    const [title, text] = deviceAlertText(a);
+    add(cls, ico, tag, title, text);
+  }
+  if (isNum(d.fuel) && d.fuel < 10) add("advisory", "⛽", "Info", "Fuel low", `${Math.round(d.fuel)} % left.`);
   return A;
 }
 function renderAlerts() {
   const A = computeAlerts(), key = JSON.stringify(A);
   if (key === lastAlertsKey) return;
   lastAlertsKey = key;
-  $("alerts").innerHTML = A.map(a => `<div class="alert ${a.lvl}" role="${a.lvl === "critical" ? "alert" : "status"}">
-    <span class="ico" aria-hidden="true">${a.lvl === "critical" ? "⛔" : "⚠️"}</span>
-    <div><b>${a.title}</b><span>${a.text}</span></div></div>`).join("");
+  const html = L => L.map(a => `<div class="alert ${a.cls}" role="${a.cls === "critical" ? "alert" : "status"}">
+    <span class="ico" aria-hidden="true">${a.ico}</span>
+    <div><b>${esc(a.title)} <em>${a.tag}</em></b><span>${esc(a.text)}</span></div></div>`).join("");
+  $("connAlerts").innerHTML = html(A.filter(a => a.conn));   // above the score: is the data current at all?
+  $("alerts").innerHTML = html(A.filter(a => !a.conn));      // car alerts: below the score
+}
+
+// ------------------------------------------------------------------ health (from the device)
+const scoreState = s => s >= 80 ? ["good", "✓", "Good"] : s >= 50 ? ["warning", "⚠", "Needs attention"] : ["critical", "⛔", "Have it checked"];
+function renderHealth() {
+  const g = dataFresh() ? S.data.diag : undefined;
+  const subs = $("hSubs");
+  if (!g) {
+    $("hScore").textContent = "—";
+    $("hState").className = "score-state";
+    $("hState").textContent = !S.data ? "Waiting for the car…" : !dataFresh() ? "No current data" :
+      g === null ? "Car not answering (ignition off?)" : "This device firmware doesn't report health";
+    subs.innerHTML = Object.keys(SUB_LABEL).map(k => `<div class="sub"><span>${SUB_LABEL[k]}</span><div class="bar"><i></i></div><span class="sv">—</span></div>`).join("");
+  } else {
+    const [cls, ico, word] = scoreState(g.health);
+    $("hScore").textContent = g.health;
+    $("hState").className = "score-state " + cls;
+    $("hState").textContent = `${ico} ${word}`;
+    subs.innerHTML = Object.keys(SUB_LABEL).map(k => {
+      const v = g.sub ? g.sub[k] : null;
+      if (v == null) return `<div class="sub"><span>${SUB_LABEL[k]}</span><span class="pill">Not tested · car doesn't report it</span></div>`;
+      const [c, i, w] = scoreState(v);
+      return `<div class="sub"><span>${SUB_LABEL[k]}</span><div class="bar ${c}"><i style="width:${v}%"></i></div><span class="sv">${v} · ${i} ${w}</span></div>`;
+    }).join("");
+  }
+  // learning
+  const learn = g ? g.learn : null;
+  $("lBar").querySelector("i").style.width = (learn || 0) + "%";
+  $("lBar").setAttribute("aria-valuenow", learn || 0);
+  let t;
+  if (learn == null) t = "Starts when the car is connected.";
+  else if (learn < 100) t = `${learn} % — learning what's normal for this car. Drive normally: idling, town and steady cruising all count. Early warnings start once a value is learned.`;
+  else t = "Learned. The device now compares every drive with this car's own normal.";
+  if (g && g.anom) {
+    const z = Math.abs(g.anom.z);
+    t += ` Most unusual right now: ${FEAT_LABEL[g.anom.f] || g.anom.f} (${z.toFixed(1)}× usual spread${z < 2 ? ", within normal" : z < 4 ? ", slightly off" : ", unusual"}).`;
+  }
+  $("lText").textContent = t;
+}
+
+// ------------------------------------------------------------------ codes
+let codeLog = JSON.parse(localStorage.getItem("obdlive.codes") || "{}");  // car -> code -> first seen
+function noteCodes(dtc) {
+  const car = (S.info && S.info.vin) || settings.deviceId || "car";
+  const book = codeLog[car] ||= {};
+  let changed = false;
+  for (const c of [...(dtc.stored || []), ...(dtc.pending || [])]) if (!book[c]) { book[c] = Date.now(); changed = true; log(`new trouble code ${c}`); }
+  if (changed) localStorage.setItem("obdlive.codes", JSON.stringify(codeLog));
+  return book;
+}
+function codeRows(list, book, kind) {
+  if (!list) return `<p class="hint">Not read yet…</p>`;
+  if (!list.length) return `<p class="none">✓ None</p>`;
+  return list.map(c => {
+    const i = dtcInfo(c), seen = book[c] ? new Date(book[c]).toLocaleString([], { dateStyle: "short", timeStyle: "short" }) : "";
+    return `<div class="code ${kind}"><div class="code-h"><b>${c}</b><span class="tag">${esc(i.group)}${i.generic ? "" : " · make-specific"}</span></div>
+      <div class="code-t">${esc(i.title)}</div>${i.advice ? `<div class="code-a">${esc(i.advice)}</div>` : ""}
+      ${seen ? `<div class="code-s">first seen ${seen}</div>` : ""}</div>`;
+  }).join("");
+}
+function renderCodes() {
+  const dtc = S.lastDtc, book = dtc ? noteCodes(dtc) : {};
+  const m = $("milCard");
+  if (!dtc) m.innerHTML = `<div class="label">Check-engine light</div><p class="hint">${S.data ? "Not read yet (car not answering?)" : "Waiting for the car…"}</p>`;
+  else if (dtc.mil == null) m.innerHTML = `<div class="label">Check-engine light</div><p class="hint">Unknown (the car doesn't report it)</p>`;
+  else m.innerHTML = `<div class="label">Check-engine light</div><div class="milrow ${dtc.mil ? "on" : "off"}">
+      <span class="ico" aria-hidden="true">${dtc.mil ? "⛔" : "✓"}</span><b>${dtc.mil ? "ON" : "Off"}</b>
+      <span>${dtc.mil ? `the engine computer reports ${dtc.n} confirmed code(s)` : dtc.n ? `${dtc.n} code(s) stored without the light` : "no confirmed faults"}</span></div>`;
+  $("storedList").innerHTML = codeRows(dtc && dtc.stored, book, "stored");
+  $("pendingList").innerHTML = codeRows(dtc && dtc.pending, book, "pending");
+  $("storedWhen").textContent = S.lastDtcAt ? (fresh(S.lastDtcAt) ? "live" : `as of ${new Date(S.lastDtcAt).toLocaleTimeString()}`) : "";
+  const rows = [["VIN", S.info && S.info.vin ? S.info.vin : "not reported"], ["ECU", S.info ? S.info.ecu : "—"]];
+  $("vehicle").innerHTML = rows.map(() => "<dt></dt><dd></dd>").join("");
+  $("vehicle").querySelectorAll("dt").forEach((e, i) => (e.textContent = rows[i][0]));
+  $("vehicle").querySelectorAll("dd").forEach((e, i) => (e.textContent = rows[i][1]));
+}
+function renderBadge() {
+  const dtc = S.lastDtc, n = dtc ? (dtc.stored || []).length + (dtc.pending || []).length : 0;
+  $("codeBadge").hidden = !n;
+  $("codeBadge").textContent = n;
 }
 
 // ------------------------------------------------------------------ header pill
 function renderConn() {
   const el = $("conn"), age = S.dataAt ? (Date.now() - S.dataAt) / 1000 : null;
+  const via = { ble: "Bluetooth", cloud: "Cloud", local: "Wi-Fi" }[S.dataSrc] || "";
   let cls, txt;
-  if (!settings.deviceId) [cls, txt] = ["bad", "Set up device"];
-  else if (!S.brokerUp) [cls, txt] = S.connecting ? ["warn", "Connecting…"] : ["bad", "Offline"];
-  else if (S.status && S.status.online === false) [cls, txt] = ["bad", "Device offline"];
+  if (dataFresh()) [cls, txt] = S.data.link !== "POLLING" ? ["bad", "No ECU"] : ["good", `Live · ${via}`];
+  else if (!settings.deviceId && !ble.device && MODE !== "local") [cls, txt] = ["bad", "Not set up"];
+  else if (!ble.up && !S.netUp) [cls, txt] = S.connecting || ble.connecting ? ["warn", "Connecting…"] : ["bad", "Offline"];
+  else if (!ble.up && S.cloudStatus && S.cloudStatus.online === false) [cls, txt] = ["bad", "Device offline"];
   else if (age == null) [cls, txt] = ["warn", "Waiting…"];
-  else if (age > STALE_S) [cls, txt] = ["warn", "Delayed"];
-  else if (S.data && S.data.link !== "POLLING") [cls, txt] = ["bad", "No ECU"];
-  else [cls, txt] = ["good", "Live"];
+  else [cls, txt] = ["warn", "Delayed"];
   el.className = "conn " + cls;
   $("connText").textContent = txt;
 }
@@ -222,7 +364,7 @@ let charts = [], winS = 120;
 function buildCharts() {
   const supported = new Set(S.info ? S.info.pids.map(p => p.key) : ["rpm", "speed"]);
   charts = CHART_DEFS.filter(c => supported.has(c.key));
-  $("charts").innerHTML = charts.map(c => `<div class="card chart" id="ch_${c.key}">
+  $("charts").innerHTML = charts.map(c => `<div class="chart" id="ch_${c.key}">
     <div class="label">${c.title} (${c.unit})<span class="now"></span></div><svg></svg><div class="tip"></div></div>`).join("");
   for (const c of charts) {
     const box = $("ch_" + c.key);
@@ -286,122 +428,157 @@ document.querySelectorAll(".seg button").forEach(b => b.addEventListener("click"
   document.querySelectorAll(".seg button").forEach(x => x.setAttribute("aria-checked", String(x === b)));
   charts.forEach(drawChart);
 }));
+$("trendsBox").addEventListener("toggle", () => { if ($("trendsBox").open) charts.forEach(drawChart); });
 
-// ------------------------------------------------------------------ diagnostics
+// ------------------------------------------------------------------ diagnostics (settings)
+function setDl(el, rows) {
+  el.innerHTML = rows.map(() => "<dt></dt><dd></dd>").join("");
+  el.querySelectorAll("dt").forEach((e, i) => (e.textContent = rows[i][0]));
+  el.querySelectorAll("dd").forEach((e, i) => (e.textContent = rows[i][1]));
+}
+function cloudText(st) {
+  if (!st) return "unknown";
+  return st.cloud ? `working (via ${st.wifi})` : st.wifiUp ? "internet OK, broker not connected" : st.wifi ? `no internet (${st.wifi} not in range)` : "off (no network set)";
+}
 function renderDiag() {
-  const st = S.status || {}, d = S.data || {};
-  const conn = MODE === "local" ? "direct to device (its Wi-Fi)" : "cloud (MQTT)";
+  const ds = S.devStatus || {}, cs = S.cloudStatus || {}, d = S.data || {};
   const rows = [
-    ["Connection", `${conn}: ${S.brokerUp ? "connected" : S.connecting ? "connecting…" : "disconnected"}`],
+    ["Data from", dataFresh() ? { ble: "Bluetooth", cloud: "cloud (MQTT)", local: "device Wi-Fi" }[S.dataSrc] : "—"],
+    ...(MODE === "local" ? [["Device Wi-Fi", S.netUp ? "connected" : "disconnected"]]
+      : [["Bluetooth", !bleAvailable() ? "not available in this browser" : ble.up ? `connected (${ble.device.name})` : ble.device ? `${ble.connecting ? "connecting" : "waiting for"} ${ble.device.name}` : "not paired"],
+         ["Cloud", !settings.deviceId ? "no device ID yet" : S.netUp ? "connected to broker" : S.connecting ? "connecting…" : "disconnected"]]),
     ["Device ID", settings.deviceId || "—"],
-    ["Device", st.online == null ? "unknown" : !st.online ? "offline"
-      : MODE === "local" ? `${st.ap || ""} · ${st.phones ?? "?"} phone(s) connected` : `online · ${st.ip} · ${st.rssi} dBm`],
-    ...(MODE === "local" ? [["Cloud upload", st.cloud ? `working (via ${st.wifi})` : st.wifiUp ? "internet OK, broker not connected" : st.wifi ? `no internet (${st.wifi} not in range)` : "off (no network set)"]] : []),
-    ["Firmware", st.fw || "—"],
+    ["Device (cloud)", cs.online == null ? "unknown" : cs.online ? `online · ${cs.ip} · ${cs.rssi} dBm` : "offline"],
+    ["Cloud upload", cloudText(S.devStatus)],
+    ["Phones nearby", ds.phones == null ? "—" : `${ds.phones} (${ds.ble ?? 0} via Bluetooth)`],
+    ["Firmware", ds.fw || cs.fw || "—"],
     ["ECU link", d.link || "—"],
-    ["ECU", S.info ? S.info.ecu : "—"],
     ["Supported", S.info ? S.info.pids.map(p => `${p.key} (${p.pid})`).join(", ") : "—"],
-    ["Messages", String(S.msgCount)],
+    ["Messages", `${S.msgCount}${ble.dropped ? ` (${ble.dropped} Bluetooth messages incomplete)` : ""}`],
     ["Last data", S.dataAt ? `${((Date.now() - S.dataAt) / 1000).toFixed(1)} s ago` : "—"],
     ["Device uptime", isNum(d.up) ? hms(d.up) : "—"],
     ["Device clock", d.ts ? new Date(d.ts * 1000).toLocaleTimeString() : "not synced"],
   ];
-  $("diag").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd></dd>`).join("");
-  $("diag").querySelectorAll("dd").forEach((dd, i) => (dd.textContent = rows[i][1]));
+  setDl($("diag"), rows);
+  // Bluetooth card
+  if (bleAvailable()) {
+    setDl($("bleState"), [["State", ble.up ? `connected to ${ble.device.name}` : ble.connecting ? "connecting…" : ble.device ? `${ble.device.name}: out of range, retrying` : "no device paired"]]);
+    $("bleConnect2").textContent = ble.device ? "Pair a different device" : "Connect via Bluetooth";
+    $("bleForget").hidden = !ble.device;
+  }
+  // nearby settings card
+  const near = MODE === "local" || ble.up;
+  $("nearCard").hidden = !near;
+  $("pinField").hidden = MODE === "local";
+  if (near) setDl($("wifiState"), [["Saved network", ds.wifi || "none"],
+    ["State", ds.wifiUp ? `connected · ${ds.ip} · ${ds.rssi} dBm` : ds.wifi ? "not connected" : "—"], ["Cloud upload", cloudText(S.devStatus)]]);
 }
 
-// ------------------------------------------------------------------ MQTT
+// ------------------------------------------------------------------ incoming messages (all transports)
 function resetDeviceState() {
-  Object.assign(S, { status: null, info: null, data: null, dataAt: 0, msgCount: 0, lastLink: null, lastUp: null });
+  Object.assign(S, { devStatus: null, cloudStatus: null, info: null, data: null, dataAt: 0, dataSrc: "", msgCount: 0,
+    lastLink: null, lastUp: null, lastDtc: null, lastDtcAt: 0, srcAt: { ble: 0, cloud: 0, local: 0 } });
   for (const k in hist) delete hist[k];
   lastAlertsKey = "";
   buildTiles();
   $("raw").textContent = "—";
 }
 
+function handle(sub, j, src) {
+  S.msgCount++;
+  if (sub === "status") {
+    if (src === "cloud") {
+      if (!S.cloudStatus || S.cloudStatus.online !== j.online) log(j.online ? `device online in the cloud (${j.rssi} dBm)` : "device went offline (cloud)");
+      S.cloudStatus = j;
+    } else S.devStatus = j;
+  } else if (sub === "info") {
+    const changed = JSON.stringify(j) !== JSON.stringify(S.info);
+    S.info = j;
+    if (changed) { buildTiles(); log(`car supports: ${j.pids.map(p => p.key).join(", ")}${j.vin ? ` · VIN ${j.vin}` : ""}`); }
+  } else if (sub === "data") {
+    const now = Date.now();
+    S.srcAt[src] = now;
+    if (src !== "ble" && fresh(S.srcAt.ble)) return;   // Bluetooth is fresher and faster: use it
+    if (src === "cloud" && fresh(S.srcAt.local)) return;
+    if (S.dataSrc !== src) log(`data via ${{ ble: "Bluetooth", cloud: "cloud", local: "device Wi-Fi" }[src]}`);
+    S.data = j; S.dataAt = now; S.dataSrc = src;
+    if (j.dtc) { S.lastDtc = j.dtc; S.lastDtcAt = now; }
+    if (j.link !== S.lastLink) { log(`ECU link: ${j.link}`); S.lastLink = j.link; }
+    const err = j.err || {};
+    for (const k of CHART_DEFS.map(c => c.key)) {
+      if (!(k in j)) continue;
+      (hist[k] ||= []).push({ t: now, v: isNum(j[k]) ? j[k] : null, why: err[k] || "no reading" });
+      const cut = now - HIST_S * 1000;
+      while (hist[k].length && hist[k][0].t < cut) hist[k].shift();
+    }
+    updateTrip(j);
+    if (!document.hidden) {   // display only: no rendering work while the app is in the background
+      if (currentView === "settings") $("raw").textContent = JSON.stringify(j, null, 1);
+      renderView();
+    }
+  }
+}
+
+// ------------------------------------------------------------------ cloud (MQTT)
 function onMqttMessage(topic, buf) {
   const prefix = `obdiot/${settings.deviceId}/`;
   if (!topic.startsWith(prefix)) return;
   const sub = topic.slice(prefix.length), txt = buf.toString();
   if (!txt) return;                           // empty retained message = cleared
   let j; try { j = JSON.parse(txt); } catch { log(`bad JSON on ${sub}`); return; }
-  handle(sub, j);
+  handle(sub, j, "cloud");
 }
 
-function handle(sub, j) {
-  S.msgCount++;
-  if (sub === "status") {
-    if (!S.status || S.status.online !== j.online) log(j.online ? `device online (${j.rssi} dBm)` : "device went offline");
-    S.status = j;
-  } else if (sub === "info") {
-    S.info = j; buildTiles();
-    log(`car supports: ${j.pids.map(p => p.key).join(", ")}`);
-  } else if (sub === "data") {
-    S.data = j; S.dataAt = Date.now();
-    if (S.status && S.status.online === false) S.status = Object.assign({}, S.status, { online: true });
-    if (j.link !== S.lastLink) { log(`ECU link: ${j.link}`); S.lastLink = j.link; }
-    const err = j.err || {};
-    for (const k of CHART_DEFS.map(c => c.key)) {
-      if (!(k in j)) continue;
-      (hist[k] ||= []).push({ t: S.dataAt, v: isNum(j[k]) ? j[k] : null, why: err[k] || "no reading" });
-      const cut = S.dataAt - HIST_S * 1000;
-      while (hist[k].length && hist[k][0].t < cut) hist[k].shift();
-    }
-    updateTrip(j);
-    $("raw").textContent = JSON.stringify(j, null, 1);
-    renderLive();
+let mqttLoading = null;
+async function connectCloud() {
+  if (S.net) { S.net.end(true); S.net = null; }
+  S.netUp = false; S.cloudStatus = null;
+  if (!settings.deviceId) return;
+  if (!window.mqtt) {
+    mqttLoading ||= loadScript("vendor/mqtt-5.17.0.min.js").catch(() => { log("MQTT library failed to load"); mqttLoading = null; });
+    await mqttLoading;
+    if (!window.mqtt) return;
   }
-}
-
-function connect() {
-  if (S.client) { S.client.end(true); S.client = null; }
-  S.brokerUp = false;
-  resetDeviceState();
-  if (MODE === "local") return connectLocal();
-  if (!settings.deviceId || !window.mqtt) return;
   S.connecting = true;
+  const id = settings.deviceId;
   const c = mqtt.connect(settings.broker, {
     clientId: "obdlive-" + Math.random().toString(16).slice(2, 10),
     reconnectPeriod: 3000, connectTimeout: 10000, keepalive: 30, clean: true,
   });
-  c.on("connect", () => {
-    S.brokerUp = true; S.connecting = false;
-    c.subscribe(`obdiot/${settings.deviceId}/#`);
-    log("connected to broker");
-  });
+  c.on("connect", () => { S.netUp = true; S.connecting = false; c.subscribe(`obdiot/${id}/#`); log("connected to broker"); });
   c.on("reconnect", () => { S.connecting = true; });
-  c.on("close", () => { if (S.brokerUp) log("broker connection lost"); S.brokerUp = false; });
+  c.on("close", () => { if (S.netUp) log("broker connection lost"); S.netUp = false; });
   c.on("offline", () => { S.connecting = false; });
   c.on("error", e => log("broker error: " + e.message));
   c.on("message", onMqttMessage);
-  S.client = c;
+  S.net = c;
 }
 
-// Local mode: the device's own WebSocket. Messages are {"t":"status|info|data","p":{...}}.
+// ------------------------------------------------------------------ local (page served by the device)
 function connectLocal() {
   S.connecting = true;
   const ws = new WebSocket(`ws://${location.host}/ws`);
   const client = {
     get connected() { return ws.readyState === WebSocket.OPEN; },
     end() { ws.onclose = null; ws.close(); },
-    reconnect() { if (S.client === client) connectLocal(); },
+    reconnect() { if (S.net === client) connectLocal(); },
   };
-  ws.onopen = () => { S.brokerUp = true; S.connecting = false; log("connected to device"); };
+  ws.onopen = () => { S.netUp = true; S.connecting = false; log("connected to device"); };
   ws.onmessage = e => {
     let m; try { m = JSON.parse(e.data); } catch { log("bad JSON from device"); return; }
-    if (m && m.t && m.p) handle(m.t, m.p);
+    if (m && m.t && m.p) handle(m.t, m.p, "local");
   };
   ws.onclose = () => {
-    if (S.brokerUp) log("device connection lost");
-    S.brokerUp = false; S.connecting = false;
-    setTimeout(() => { if (S.client === client) connectLocal(); }, 2000);
+    if (S.netUp) log("device connection lost");
+    S.netUp = false; S.connecting = false;
+    setTimeout(() => { if (S.net === client) connectLocal(); }, 2000);
   };
-  S.client = client;
+  S.net = client;
 }
 
 // Was this page served by the device itself? Then it answers api/device.
 async function detectDevice() {
-  if (location.protocol !== "http:") return null;  // hosted (HTTPS) copy: cloud mode
+  if (location.protocol !== "http:") return null;  // hosted (HTTPS) copy
   try {
     const r = await fetch("api/device", { cache: "no-store", signal: AbortSignal.timeout(2500) });
     if (!r.ok) return null;
@@ -418,33 +595,161 @@ function loadScript(src) {
   });
 }
 
-// ------------------------------------------------------------------ device Wi-Fi setup (local mode only)
+// ------------------------------------------------------------------ Bluetooth LE
+// Device -> app: notifications of [header][text]; header bit 7 = last chunk, bits 0-6 = counter.
+const ble = { device: null, rx: null, up: false, connecting: false, parts: [], expect: null, dropped: 0,
+              retryT: null, waiters: [] };
+const bleAvailable = () => !!(navigator.bluetooth && window.isSecureContext) && MODE !== "local";
+const utf8 = new TextDecoder();
+
+function bleChunk(dv) {
+  const b = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
+  if (!b.length) return;
+  const last = b[0] & 0x80, seq = b[0] & 0x7f;
+  if (ble.expect != null && seq !== ble.expect && ble.parts.length) { ble.parts = []; ble.dropped++; }  // lost a chunk
+  ble.expect = (seq + 1) & 0x7f;
+  ble.parts.push(b.slice(1));
+  if (!last) return;
+  const len = ble.parts.reduce((n, p) => n + p.length, 0), all = new Uint8Array(len);
+  let o = 0;
+  for (const p of ble.parts) { all.set(p, o); o += p.length; }
+  ble.parts = [];
+  let m; try { m = JSON.parse(utf8.decode(all)); } catch { ble.dropped++; return; }
+  if (!m || !m.t) return;
+  for (const w of [...ble.waiters]) if (w.match(m)) { ble.waiters.splice(ble.waiters.indexOf(w), 1); w.done(m.p); }
+  if (m.t === "device") bleDevice(m.p);
+  else if (m.t === "status" || m.t === "info" || m.t === "data") handle(m.t, m.p, "ble");
+}
+
+// The device told us its id: use it for the cloud too (watch from anywhere later).
+function bleDevice(p) {
+  if (!p || !/^[0-9a-f]{12}$/.test(p.id) || p.id === settings.deviceId) return;
+  const had = settings.deviceId;
+  settings.deviceId = p.id; saveSettings(); fillSettingsForm();
+  log(`device ID ${p.id} saved from Bluetooth`);
+  if (had) resetDeviceState();
+  connectCloud();
+}
+
+async function bleChoose() {
+  if (!bleAvailable()) { alert("Bluetooth needs Chrome or Edge (Android, Windows, Linux)."); return; }
+  let dev;
+  try { dev = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: "OBD-" }], optionalServices: [BLE_UUID.svc] }); }
+  catch (e) { if (e.name !== "NotFoundError") log("Bluetooth: " + e.message); return; }  // NotFoundError = chooser cancelled
+  bleUse(dev);
+}
+
+function bleUse(dev) {
+  if (ble.device && ble.device !== dev) { ble.device.ongattserverdisconnected = null; try { ble.device.gatt.disconnect(); } catch {} }
+  ble.device = dev; ble.up = false;
+  settings.bleName = dev.name || ""; saveSettings();
+  dev.ongattserverdisconnected = () => {
+    if (ble.up) log("Bluetooth connection lost");
+    ble.up = false; ble.rx = null;
+    bleRetry();
+  };
+  bleConnect();
+}
+
+async function bleConnect() {
+  if (!ble.device || ble.connecting || ble.up) return;
+  ble.connecting = true;
+  const dev = ble.device;
+  try {
+    const timeout = new Promise((_, no) => setTimeout(() => no(new Error("not in range")), 12000));
+    const server = await Promise.race([dev.gatt.connect(), timeout]);
+    const svc = await server.getPrimaryService(BLE_UUID.svc);
+    const tx = await svc.getCharacteristic(BLE_UUID.tx);
+    ble.rx = await svc.getCharacteristic(BLE_UUID.rx);
+    ble.parts = []; ble.expect = null;
+    tx.addEventListener("characteristicvaluechanged", e => bleChunk(e.target.value));
+    await tx.startNotifications();
+    if (dev !== ble.device) return;
+    ble.up = true;
+    log(`Bluetooth: connected to ${dev.name}`);
+  } catch (e) {
+    try { dev.gatt.disconnect(); } catch {}
+    if (dev === ble.device) bleRetry();
+  } finally { ble.connecting = false; }
+}
+
+function bleRetry() {
+  clearTimeout(ble.retryT);
+  if (!ble.device) return;
+  ble.retryT = setTimeout(() => (document.visibilityState === "visible" ? bleConnect() : bleRetry()), 4000);
+}
+
+function bleForget() {
+  clearTimeout(ble.retryT);
+  if (ble.device) { ble.device.ongattserverdisconnected = null; try { ble.device.gatt.disconnect(); } catch {} }
+  Object.assign(ble, { device: null, rx: null, up: false });
+  settings.bleName = ""; saveSettings();
+  log("Bluetooth disconnected");
+}
+
+// Send a command, wait for the device's answer message.
+function bleCommand(text, match, timeoutMs = 20000) {
+  return new Promise(async (ok, no) => {
+    if (!ble.up || !ble.rx) return no(new Error("Bluetooth not connected"));
+    const w = { match, done: ok };
+    ble.waiters.push(w);
+    setTimeout(() => { const i = ble.waiters.indexOf(w); if (i >= 0) { ble.waiters.splice(i, 1); no(new Error("no answer from the device")); } }, timeoutMs);
+    try { await ble.rx.writeValueWithResponse(new TextEncoder().encode(text)); }
+    catch (e) { ble.waiters.splice(ble.waiters.indexOf(w), 1); no(e); }
+  });
+}
+const ackFor = c => m => m.t === "ack" && m.p && m.p.c === c;
+
+// Reconnect to a device paired earlier without the chooser (Chrome: getDevices).
+async function bleRestore() {
+  if (!bleAvailable() || !navigator.bluetooth.getDevices || !settings.bleName) return;
+  try {
+    const devs = await navigator.bluetooth.getDevices();
+    const d = devs.find(x => x.name === settings.bleName) || devs.find(x => (x.name || "").startsWith("OBD-"));
+    if (d) { log(`Bluetooth: looking for ${d.name}`); bleUse(d); }
+  } catch { /* not supported */ }
+}
+
+$("bleConnect1").addEventListener("click", bleChoose);
+$("bleConnect2").addEventListener("click", bleChoose);
+$("bleForget").addEventListener("click", bleForget);
+
+// ------------------------------------------------------------------ device settings: over Bluetooth or local Wi-Fi
 async function api(path, opts) {
   const r = await fetch(path, Object.assign({ cache: "no-store", signal: AbortSignal.timeout(8000) }, opts));
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
   return j;
 }
-async function refreshWifiState() {
-  try {
-    const w = await api("api/wifi");
-    const rows = [["Saved network", w.ssid || "none"],
-                  ["State", w.connected ? `connected · ${w.ip} · ${w.rssi} dBm` : w.ssid ? "not connected" : "—"]];
-    $("wifiState").innerHTML = rows.map(() => "<dt></dt><dd></dd>").join("");
-    $("wifiState").querySelectorAll("dt").forEach((dt, i) => (dt.textContent = rows[i][0]));
-    $("wifiState").querySelectorAll("dd").forEach((dd, i) => (dd.textContent = rows[i][1]));
-  } catch (e) { $("wifiErr").textContent = "Could not read the device's Wi-Fi state: " + e.message; }
+function pin() {
+  const p = $("pin").value || settings.pin;
+  if (!p) throw new Error("enter the device password first");
+  return p;
 }
+async function deviceCmd(cmd, args) {   // -> resolves on success, throws with the device's message
+  if (MODE === "local") {
+    if (cmd === "wifi") return api("api/wifi", { method: "POST", body: new URLSearchParams({ ssid: args[0], pass: args[1] }) });
+    if (cmd === "reset") return api("api/baseline/reset", { method: "POST" });
+  }
+  const p = pin();
+  const a = await bleCommand([cmd, ...args, p].join("\n"), ackFor(cmd));
+  if (!a.ok) throw new Error(a.err || "refused");
+  if (settings.pin !== p) { settings.pin = p; saveSettings(); }
+  return a;
+}
+
 $("wifiScan").addEventListener("click", async () => {
   const btn = $("wifiScan"), list = $("wifiList");
   btn.disabled = true; btn.textContent = "Searching…"; list.innerHTML = ""; $("wifiErr").textContent = "";
   try {
-    let j;
-    for (let i = 0; i < 15; i++) {           // the device scans in the background; poll for the result
-      j = await api("api/scan");
-      if (j.networks) break;
-      await new Promise(r => setTimeout(r, 1000));
-    }
+    let j = {};
+    if (MODE === "local") {
+      for (let i = 0; i < 15; i++) {           // the device scans in the background; poll for the result
+        j = await api("api/scan");
+        if (j.networks) break;
+        await new Promise(r => setTimeout(r, 1000));
+      }
+    } else j = await bleCommand("scan", m => m.t === "scan");
     const nets = (j.networks || []).sort((a, b) => b.rssi - a.rssi)
       .filter((n, i, all) => all.findIndex(m => m.ssid === n.ssid) === i);  // one entry per name
     if (!nets.length) list.textContent = "No networks found.";
@@ -465,13 +770,17 @@ $("wifiSave").addEventListener("click", async () => {
   if (pass && pass.length < 8) { $("wifiErr").textContent = "Wi-Fi passwords are at least 8 characters."; return; }
   $("wifiErr").textContent = "";
   try {
-    await api("api/wifi", { method: "POST", body: new URLSearchParams({ ssid, pass }) });
+    await deviceCmd("wifi", [ssid, pass]);
     $("wifiPass").value = "";
     log(`device will use "${ssid}" for cloud upload`);
-    $("wifiErr").textContent = "";
-    setTimeout(refreshWifiState, 6000);
-    alert(`Saved. The device is joining "${ssid}". Your phone may drop off the device's Wi-Fi for a few seconds and reconnect.`);
+    alert(`Saved. The device is joining "${ssid}".` + (MODE === "local" ? " Your phone may drop off the device's Wi-Fi for a few seconds and reconnect." : ""));
   } catch (e) { $("wifiErr").textContent = "Saving failed: " + e.message; }
+});
+$("baseReset").addEventListener("click", async () => {
+  if (!confirm("Forget everything the device learned about this car? Early warnings pause until it has learned again.")) return;
+  $("baseErr").textContent = "";
+  try { await deviceCmd("reset", []); log("learned baseline reset"); }
+  catch (e) { $("baseErr").textContent = "Failed: " + e.message; }
 });
 
 // ------------------------------------------------------------------ screen wake lock (dashboard use in the car)
@@ -484,19 +793,32 @@ async function updateWake() {
 }
 document.addEventListener("visibilitychange", () => {
   updateWake();
+  if (document.visibilityState !== "visible") return;
   // phones pause timers in the background: reconnect straight away when the app comes back
-  if (document.visibilityState === "visible" && S.client && !S.client.connected) S.client.reconnect();
+  if (S.net && !S.net.connected) S.net.reconnect();
+  if (ble.device && !ble.up) bleConnect();
+  renderAll();
 });
 
 // ------------------------------------------------------------------ navigation + settings form
-let currentView = "live";
+let currentView = "health";
+function renderView() {
+  renderConn(); renderAlerts(); renderBadge();
+  if (currentView === "health") renderHealth();
+  else if (currentView === "live") renderLive();
+  else if (currentView === "codes") renderCodes();
+  else if (currentView === "trip") renderTrip();
+  else if (currentView === "settings") renderDiag();
+  const showConnect = MODE !== "local" && !dataFresh() && !ble.device && (bleAvailable() || !settings.deviceId);
+  $("connectCard").hidden = !showConnect;
+}
+const renderAll = renderView;
 function show(view) {
   currentView = view;
   document.querySelectorAll(".view").forEach(v => (v.hidden = v.id !== "view-" + view));
   document.querySelectorAll(".tabs button").forEach(b => b.toggleAttribute("aria-current", b.dataset.view === view));
-  if (view === "trends") charts.forEach(drawChart);
-  if (view === "trip") renderTrip();
-  if (view === "settings") { renderDiag(); if (MODE === "local") refreshWifiState(); }
+  if (view === "settings" && S.data) $("raw").textContent = JSON.stringify(S.data, null, 1);
+  renderView();
   window.scrollTo(0, 0);
 }
 document.querySelectorAll(".tabs button").forEach(b => b.addEventListener("click", () => show(b.dataset.view)));
@@ -510,44 +832,44 @@ function fillSettingsForm() {
 $("setSave").addEventListener("click", () => {
   const id = $("setId").value.trim().toLowerCase().replace(/[^0-9a-f]/g, "");
   const broker = $("setBroker").value.trim() || DEFAULT_BROKER;
-  if (!/^[0-9a-f]{12}$/.test(id)) { $("setErr").textContent = "The device ID is 12 characters, 0-9 and a-f."; return; }
+  if (id && !/^[0-9a-f]{12}$/.test(id)) { $("setErr").textContent = "The device ID is 12 characters, 0-9 and a-f."; return; }
   if (!/^wss?:\/\//.test(broker)) { $("setErr").textContent = "The broker URL must start with wss:// (or ws://)."; return; }
   $("setErr").textContent = "";
   const changed = id !== settings.deviceId || broker !== settings.broker;
   Object.assign(settings, { deviceId: id, broker, wake: $("setWake").checked });
   saveSettings(); updateWake();
-  if (changed) { log(`device set to ${id}`); connect(); }
+  if (changed) { log(id ? `device set to ${id}` : "device ID cleared"); resetDeviceState(); connectCloud(); }
   fillSettingsForm();
-  show("live");
+  show("health");
 });
 
 // ------------------------------------------------------------------ start
 async function start() {
   buildTiles();
   drawGauge("rpm", null); drawGauge("speed", null);
-  renderTrip();
   const dev = await detectDevice();
   if (dev) {
     MODE = "local";
     settings.deviceId = dev.id; saveSettings();
-    $("deviceCard").hidden = true; $("wifiCard").hidden = false;
+    $("deviceCard").hidden = true;
     log(`opened from the device ${dev.ap} (no internet needed)`);
+    connectLocal();
   } else {
-    try { await loadScript("vendor/mqtt-5.17.0.min.js"); } catch (e) { log("MQTT library failed to load"); }
+    $("bleCard").hidden = !bleAvailable();
+    if (!bleAvailable()) {
+      $("bleConnect1").hidden = true;
+      $("connectHint").textContent = "This browser has no Bluetooth (use Chrome or Edge on Android, Windows or Linux). " +
+        "To watch over the internet instead, enter the device ID in Settings.";
+    }
+    connectCloud();
+    bleRestore();
   }
   fillSettingsForm();
-  connect();
-  show(settings.deviceId ? "live" : "settings");
+  show("health");
   updateWake();
 }
 start();
 
-setInterval(() => {
-  renderConn(); renderAlerts();
-  if (currentView === "live") renderLive();
-  if (currentView === "trip") renderTrip();
-  if (currentView === "settings") renderDiag();
-}, 500);
-setInterval(() => { if (currentView === "trends") charts.forEach(drawChart); }, 1000);
+setInterval(() => { if (!document.hidden) renderView(); }, 1000);
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(e => log("offline cache unavailable: " + e.message));
