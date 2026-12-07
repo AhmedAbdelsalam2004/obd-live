@@ -214,3 +214,25 @@ details.trends .seg { display: inline-flex; margin-bottom: 4px; }
 .tabs button { position: relative; }
 .badge { position: absolute; top: 4px; left: calc(50% + 6px); min-width: 17px; height: 17px; padding: 0 4px; border-radius: 9px;
          background: var(--critical); color: #fff; font-size: 11px; font-weight: 700; line-height: 17px; }
+
+/* ---------------------------------------------------------------- history */
+#histWin { margin-bottom: 2px; }
+.hchart { position: relative; }
+.hchart svg { width: 100%; height: 170px; display: block; touch-action: pan-y; }
+.rows { display: grid; }
+.row { padding: 8px 0; border-top: 1px solid var(--border); font-size: 14px; }
+.row:first-child { border-top: 0; }
+.row-h { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.row-m { color: var(--text-secondary); font-size: 13px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.row-s { font-size: 12.5px; margin-top: 3px; color: var(--warn-ink); }
+.row.ev { display: grid; grid-template-columns: 1.6em 1fr; gap: 6px; align-items: start; }
+.row.ev .ico { text-align: center; color: var(--text-secondary); }
+.row.ev .hint { margin: 1px 0 0; font-size: 12px; }
+.row.ev.sev2 > div > div:first-child { font-weight: 600; }
+.row.ev.sev3 > div > div:first-child { font-weight: 650; color: var(--critical-ink); }
+.st { font-size: 12px; font-weight: 600; }
+.st.good { color: var(--good-ink); }
+.st.warning { color: var(--warn-ink); }
+.st.critical { color: var(--critical-ink); }
+.issue { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; font-size: 14px; }
+.issue .hint { margin: 0; }

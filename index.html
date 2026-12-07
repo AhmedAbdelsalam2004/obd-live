@@ -78,12 +78,31 @@
         clearing them is left to a workshop (read-only by design).</p>
     </section>
 
-    <!-- ============================================================ TRIP -->
-    <section class="view" id="view-trip" aria-label="Trip" hidden>
-      <div class="card trip-hero"><div class="label">Distance</div><div class="big" id="tripDist">0.00</div><div class="unit">km</div></div>
-      <div class="tiles" id="tripTiles"></div>
-      <button class="btn" id="tripReset">Start new trip</button>
-      <p class="foot">Distance is integrated from the speed readings while this app is open; gaps in the data are not counted.</p>
+    <!-- ============================================================ HISTORY -->
+    <section class="view" id="view-history" aria-label="History" hidden>
+      <div class="seg" id="histWin" role="radiogroup" aria-label="Period">
+        <button role="radio" data-days="7" aria-checked="true">7 days</button>
+        <button role="radio" data-days="30" aria-checked="false">30 days</button>
+        <button role="radio" data-days="0" aria-checked="false">All</button>
+      </div>
+      <div class="card">
+        <div class="label">Summary</div>
+        <div class="tiles" id="histTiles"></div>
+        <div id="histIssues"></div>
+      </div>
+      <div class="card hchart">
+        <div class="label">Health per drive <span class="hint">average, tap a point for details</span></div>
+        <svg id="histChart" aria-label="Average health of each drive"></svg><div class="tip" id="histTip"></div>
+      </div>
+      <div class="card"><div class="label">Drives</div><div id="driveList" class="rows"></div></div>
+      <div class="card"><div class="label">Events</div><div id="eventList" class="rows"></div></div>
+      <div class="card">
+        <div class="label">This trip <span class="hint">counted by this phone while the app is open</span></div>
+        <div class="trip-hero"><div class="big" id="tripDist">0.00</div><div class="unit">km</div></div>
+        <div class="tiles" id="tripTiles"></div>
+        <button class="btn secondary" id="tripReset">Start new trip</button>
+      </div>
+      <p class="foot" id="histFoot"></p>
     </section>
 
     <!-- ============================================================ SETTINGS -->
@@ -154,7 +173,7 @@
     <button data-view="health" aria-current="page"><svg viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z" /></svg>Health</button>
     <button data-view="live"><svg viewBox="0 0 24 24"><path d="M4 17a8 8 0 1 1 16 0" /><path d="M12 17l4-5" /></svg>Live</button>
     <button data-view="codes"><svg viewBox="0 0 24 24"><path d="M5 19h14L12 5z" /><path d="M12 11v3M12 16.5v.5" /></svg>Codes<span class="badge" id="codeBadge" hidden></span></button>
-    <button data-view="trip"><svg viewBox="0 0 24 24"><path d="M5 20V5h11l-2 4 2 4H5" /></svg>Trip</button>
+    <button data-view="history"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" /></svg>History</button>
     <button data-view="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" /><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1" /></svg>Settings</button>
   </nav>
 </div>

@@ -213,8 +213,26 @@ function deviceAlertText(a) {
       return ["Possible fault being confirmed", `${n0(v)} pending code(s): the engine computer saw a problem once and is watching it. See the Codes tab.`];
     case "anom":
       return ["Unusual for this car", `${FEAT_LABEL[x] || x} is ${v > 0 ? "higher" : "lower"} than this car normally shows (${n1(Math.abs(v))}× its usual spread). Not a fault yet: an early warning.`];
+    case "trend": {
+      const f = TREND_UNIT[x] || { u: "", d: 2 };
+      const eta = a.eta >= 0 ? (a.eta === 0 ? " It has reached the warning limit." : ` At this rate it reaches the warning limit in about ${a.eta} drive${a.eta === 1 ? "" : "s"}.`) : "";
+      return [`Slowly getting worse: ${(FEAT_LABEL[x] || x).toLowerCase()}`,
+        `Changing by about ${v > 0 ? "+" : "−"}${Math.abs(v).toFixed(f.d)}${f.u} per drive over the recent drives.${eta}`];
+    }
   }
   return [a.id, ""];
+}
+const TREND_UNIT = { volts: { u: " V", d: 2 }, coolant: { u: " °C", d: 1 }, idle_rpm: { u: " rpm", d: 0 },
+  idle_rough: { u: " rpm", d: 1 }, idle_trim: { u: " %", d: 1 }, cruise_trim: { u: " %", d: 1 } };
+const ISSUE_LABEL = { cool_hot: "Engine hot", cool_thermo: "Engine not warming up", chg_low: "Low charging voltage",
+  chg_high: "High charging voltage", bat_low: "Battery low", trim_lean: "Running lean", trim_rich: "Running rich",
+  idle_rough: "Rough idle", stuck: "Frozen sensor", dtc_stored: "Check-engine codes", dtc_pending: "Pending codes",
+  anom: "Unusual for this car", trend: "Slow trend" };
+// Full text of a device alert, including "keeps coming back" when the device says so.
+function alertText(a) {
+  const [title, text] = deviceAlertText(a);
+  if (!a.rec || a.rec < 2) return [title, text];
+  return [title, `${text} Came up in ${a.rec} of the last 5 drives${a.rec >= 3 && a.id !== "trend" ? ", so it is reported one level higher" : ""}.`];
 }
 
 let lastAlertsKey = "";
@@ -240,7 +258,7 @@ function computeAlerts() {
   const al = (d.diag && d.diag.alerts) || [];
   for (const a of [...al].sort((p, q) => q.sev - p.sev)) {
     const [cls, ico, tag] = LEVEL[a.sev] || LEVEL[1];
-    const [title, text] = deviceAlertText(a);
+    const [title, text] = alertText(a);
     add(cls, ico, tag, title, text);
   }
   if (isNum(d.fuel) && d.fuel < 10) add("advisory", "⛽", "Info", "Fuel low", `${Math.round(d.fuel)} % left.`);
@@ -286,11 +304,14 @@ function renderHealth() {
   $("lBar").setAttribute("aria-valuenow", learn || 0);
   let t;
   if (learn == null) t = "Starts when the car is connected.";
-  else if (learn < 100) t = `${learn} % — learning what's normal for this car. Drive normally: idling, town and steady cruising all count. Early warnings start once a value is learned.`;
+  else if (learn < 100) t = `${learn} % confident about what's normal for this car. Drive normally: idling, town and steady cruising all count; full confidence needs a few drives. Until then early warnings need stronger evidence.`;
   else t = "Learned. The device now compares every drive with this car's own normal.";
+  if (g && isNum(g.drives)) t += ` ${g.drives} drive${g.drives === 1 ? "" : "s"} remembered for trends.`;
+  if (g && g.lim) t += ` Using this car's own advisory limits: rough idle above ${g.lim.rough} rpm, fuel trim beyond ±${g.lim.trim} %.`;
   if (g && g.anom) {
     const z = Math.abs(g.anom.z);
-    t += ` Most unusual right now: ${FEAT_LABEL[g.anom.f] || g.anom.f} (${z.toFixed(1)}× usual spread${z < 2 ? ", within normal" : z < 4 ? ", slightly off" : ", unusual"}).`;
+    const need = g.anom.need || 4;
+    t += ` Most unusual right now: ${FEAT_LABEL[g.anom.f] || g.anom.f} (${z.toFixed(1)}× usual spread; warning at ${need.toFixed(1)}×${z < 2 ? ", within normal" : z < need ? ", slightly off" : ""}).`;
   }
   $("lText").textContent = t;
 }
@@ -309,7 +330,8 @@ function codeRows(list, book, kind) {
   if (!list) return `<p class="hint">Not read yet…</p>`;
   if (!list.length) return `<p class="none">✓ None</p>`;
   return list.map(c => {
-    const i = dtcInfo(c), seen = book[c] ? new Date(book[c]).toLocaleString([], { dateStyle: "short", timeStyle: "short" }) : "";
+    const first = Math.min(book[c] || Infinity, histFirstSeen(c));
+    const i = dtcInfo(c), seen = isFinite(first) ? new Date(first).toLocaleString([], { dateStyle: "short", timeStyle: "short" }) : "";
     return `<div class="code ${kind}"><div class="code-h"><b>${c}</b><span class="tag">${esc(i.group)}${i.generic ? "" : " · make-specific"}</span></div>
       <div class="code-t">${esc(i.title)}</div>${i.advice ? `<div class="code-a">${esc(i.advice)}</div>` : ""}
       ${seen ? `<div class="code-s">first seen ${seen}</div>` : ""}</div>`;
@@ -423,9 +445,9 @@ function drawChart(c) {
   const latest = pts.length ? pts[pts.length - 1] : null;
   c.nowEl.textContent = latest && latest.v != null && now - latest.t < STALE_S * 1000 ? `${+latest.v.toFixed(c.unit === "V" ? 2 : 0)} ${c.unit}` : "—";
 }
-document.querySelectorAll(".seg button").forEach(b => b.addEventListener("click", () => {
+document.querySelectorAll(".seg button[data-win]").forEach(b => b.addEventListener("click", () => {
   winS = +b.dataset.win;
-  document.querySelectorAll(".seg button").forEach(x => x.setAttribute("aria-checked", String(x === b)));
+  document.querySelectorAll(".seg button[data-win]").forEach(x => x.setAttribute("aria-checked", String(x === b)));
   charts.forEach(drawChart);
 }));
 $("trendsBox").addEventListener("toggle", () => { if ($("trendsBox").open) charts.forEach(drawChart); });
@@ -479,6 +501,7 @@ function resetDeviceState() {
   Object.assign(S, { devStatus: null, cloudStatus: null, info: null, data: null, dataAt: 0, dataSrc: "", msgCount: 0,
     lastLink: null, lastUp: null, lastDtc: null, lastDtcAt: 0, srcAt: { ble: 0, cloud: 0, local: 0 } });
   for (const k in hist) delete hist[k];
+  H = null;
   lastAlertsKey = "";
   buildTiles();
   $("raw").textContent = "—";
@@ -495,6 +518,8 @@ function handle(sub, j, src) {
     const changed = JSON.stringify(j) !== JSON.stringify(S.info);
     S.info = j;
     if (changed) { buildTiles(); log(`car supports: ${j.pids.map(p => p.key).join(", ")}${j.vin ? ` · VIN ${j.vin}` : ""}`); }
+  } else if (sub === "hist") {
+    histMerge(j);
   } else if (sub === "data") {
     const now = Date.now();
     S.srcAt[src] = now;
@@ -617,8 +642,16 @@ function bleChunk(dv) {
   let m; try { m = JSON.parse(utf8.decode(all)); } catch { ble.dropped++; return; }
   if (!m || !m.t) return;
   for (const w of [...ble.waiters]) if (w.match(m)) { ble.waiters.splice(ble.waiters.indexOf(w), 1); w.done(m.p); }
-  if (m.t === "device") bleDevice(m.p);
-  else if (m.t === "status" || m.t === "info" || m.t === "data") handle(m.t, m.p, "ble");
+  if (m.t === "device") {
+    bleDevice(m.p);
+    // our clock for the device's records, then whatever history we don't have yet
+    bleSend(`time\n${Math.floor(Date.now() / 1000)}`).then(() => bleSend(`hist\n${histLoad().last}`));
+  } else if (["status", "info", "data", "hist"].includes(m.t)) handle(m.t, m.p, "ble");
+}
+
+function bleSend(text) {  // command without waiting for an answer
+  if (!ble.up || !ble.rx) return Promise.resolve();
+  return ble.rx.writeValueWithResponse(new TextEncoder().encode(text)).catch(e => log("Bluetooth write failed: " + e.message));
 }
 
 // The device told us its id: use it for the cloud too (watch from anywhere later).
@@ -783,6 +816,196 @@ $("baseReset").addEventListener("click", async () => {
   catch (e) { $("baseErr").textContent = "Failed: " + e.message; }
 });
 
+// ------------------------------------------------------------------ history (kept on the device, copied here)
+// The device logs events and one summary per drive (firmware history.h). The app keeps a copy per
+// device, fetches only records it doesn't have (Bluetooth / device Wi-Fi) and adds live records
+// from any link, including the cloud.
+const HIST_MAX_EV = 3000, HIST_MAX_DR = 600;
+let H = null;          // {id, last, ev:[], dr:[], syncedAt}
+let histDays = 7;
+function histLoad() {
+  const id = settings.deviceId || "unknown";
+  if (H && H.id === id) return H;
+  H = Object.assign({ last: 0, ev: [], dr: [], syncedAt: 0 }, JSON.parse(localStorage.getItem("obdlive.hist." + id) || "null") || {});
+  H.id = id;
+  fixTimes(H);
+  return H;
+}
+let histSaveT = null;
+function histSave() {
+  clearTimeout(histSaveT);
+  histSaveT = setTimeout(() => {
+    const { last, ev, dr, syncedAt } = H;
+    try { localStorage.setItem("obdlive.hist." + H.id, JSON.stringify({ last, ev, dr, syncedAt })); } catch { log("history copy too big for this browser's storage"); }
+  }, 1000);
+}
+// Records written before the device knew the time have ts 0: estimate from a later record of
+// the same boot (same uptime clock).
+function fixTimes(h) {
+  const ref = {};
+  for (const r of [...h.ev, ...h.dr]) if (r.ts > 0 && !(r.b in ref)) ref[r.b] = r;
+  for (const r of [...h.ev, ...h.dr]) r.t = r.ts > 0 ? r.ts : ref[r.b] ? ref[r.b].ts - (ref[r.b].up - r.up) : 0;
+}
+function histMerge(p) {
+  const h = histLoad();
+  if (isNum(p.seq) && p.seq < h.last) { h.ev = []; h.dr = []; h.last = 0; log("device history was reset: starting a new copy"); }
+  const add = (arr, recs) => {
+    if (!recs || !recs.length) return;
+    const have = new Set(arr.map(r => r.s));
+    for (const r of recs) if (!have.has(r.s)) arr.push(r);
+    arr.sort((a, b) => a.s - b.s);
+  };
+  add(h.ev, p.ev); add(h.dr, p.dr);
+  if (h.ev.length > HIST_MAX_EV) h.ev.splice(0, h.ev.length - HIST_MAX_EV);
+  if (h.dr.length > HIST_MAX_DR) h.dr.splice(0, h.dr.length - HIST_MAX_DR);
+  if (!p.live && isNum(p.last)) { h.last = Math.max(h.last, p.last); if (!p.more) h.syncedAt = Date.now(); }
+  else for (const r of [...(p.ev || []), ...(p.dr || [])].sort((a, b) => a.s - b.s)) if (r.s === h.last + 1) h.last = r.s;  // gap: next sync fills it
+  for (const e of p.live ? p.ev || [] : []) logHistEvent(e);
+  fixTimes(h); histSave();
+  if (!document.hidden && currentView === "history") renderHistory();
+}
+function logHistEvent(e) { const [, txt] = eventText(e); log(txt); }
+async function localHistSync() {
+  try {
+    await api("api/time", { method: "POST", body: new URLSearchParams({ t: Math.floor(Date.now() / 1000) }) });
+    for (let i = 0; i < 50; i++) {
+      const p = await api(`api/hist?since=${histLoad().last}`);
+      histMerge(p);
+      if (!p.more) break;
+    }
+  } catch (e) { log("history download failed: " + e.message); }
+}
+function histFirstSeen(code) {
+  const e = H && H.ev.find(r => r.e === "code" && r.c === code && r.on && r.t);
+  return e ? e.t * 1000 : Infinity;
+}
+
+const fmtWhen = t => !t ? "time unknown" : new Date(t * 1000).toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+const fmtDur = s => s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.round(s % 3600 / 60)} min` : `${Math.max(1, Math.round(s / 60))} min`;
+const SEV_ICON = ["✓", "ℹ️", "⚠️", "⛔"], SEV_WORD = ["", "Advisory", "Warning", "Critical"];
+
+// [severity 0-3, text] for one event record
+function eventText(e) {
+  switch (e.e) {
+    case "alert": {
+      const [title] = deviceAlertText(e);
+      return e.sev ? [e.sev, `${title} (${SEV_WORD[e.sev]}${e.rec >= 3 ? ", keeps coming back" : ""})`] : [0, `${ISSUE_LABEL[e.id] || e.id}: cleared`];
+    }
+    case "code": {
+      const i = dtcInfo(e.c);
+      return e.on ? [e.k === "stored" ? 2 : 1, `${e.c} ${e.k === "stored" ? "stored" : "pending"}: ${i.title}`] : [0, `${e.c} no longer ${e.k === "stored" ? "stored" : "pending"}`];
+    }
+    case "mil": return e.on ? [2, `Check-engine light ON (${e.n} code${e.n === 1 ? "" : "s"})`] : [0, "Check-engine light off"];
+    case "drive": return [-1, `Drive #${e.d} started`];
+    case "ecu": return e.on ? [-1, "Car answering again"] : [-1, "Car stopped answering (ignition off?)"];
+    case "trend": {
+      const [title, text] = deviceAlertText({ id: "trend", sev: e.sev, v: e.d, x: e.f, eta: e.eta });
+      return [e.sev || 1, `${title}. ${text}`];
+    }
+    case "base": return e.what === "reset" ? [-1, "Learned values reset (learning again)"] : [-1, `Learned this car's normal: ${(FEAT_LABEL[e.f] || e.f).toLowerCase()}`];
+    case "car": return [-1, e.new ? "New car: learning what's normal starts" : "Car recognised (learned values loaded)"];
+  }
+  return [-1, e.e];
+}
+
+function inPeriod(t) { return histDays === 0 || (t && t * 1000 >= Date.now() - histDays * 86400e3); }
+
+function renderHistory() {
+  const h = histLoad();
+  const drives = h.dr.filter(d => inPeriod(d.t)), events = h.ev.filter(e => inPeriod(e.t) && e.e !== "drive");  // drives have their own list
+  // summary
+  const runS = drives.reduce((a, d) => a + (d.run || 0), 0), km = drives.reduce((a, d) => a + (d.km || 0), 0);
+  const withH = drives.filter(d => isNum(d.hAvg));
+  const wsum = withH.reduce((a, d) => a + (d.dur || 1), 0);
+  const avgH = wsum ? Math.round(withH.reduce((a, d) => a + d.hAvg * (d.dur || 1), 0) / wsum) : null;
+  const minH = withH.length ? Math.min(...withH.map(d => d.hMin)) : null;
+  const al = drives.reduce((a, d) => (d.al || [0, 0, 0]).map((n, i) => a[i] + n), [0, 0, 0]);
+  const st = v => v == null ? "" : ` <small>${scoreState(v)[1]} ${["Good", "Attention", "Check"][["good", "warning", "critical"].indexOf(scoreState(v)[0])]}</small>`;
+  const tiles = [
+    ["Drives", drives.length, ""], ["Distance", km.toFixed(1), "km"], ["Engine running", runS ? fmtDur(runS) : "—", ""],
+    ["Average health", avgH ?? "—", st(avgH)], ["Lowest health", minH ?? "—", st(minH)],
+    ["Alerts", `${al[2]}<small>⛔</small> ${al[1]}<small>⚠️</small> ${al[0]}<small>ℹ️</small>`, ""],
+  ];
+  $("histTiles").innerHTML = tiles.map(([k, v, u]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}${u && !u.startsWith(" ") ? `<small>${u}</small>` : u}</div></div>`).join("");
+  const counts = {};
+  for (const d of drives) for (const id of d.ids || []) counts[id] = (counts[id] || 0) + 1;
+  const codes = [...new Set(drives.flatMap(d => d.codes || []))];
+  const top = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 5);
+  $("histIssues").innerHTML = (top.length ? `<div class="sublabel">Most frequent issues</div>` + top.map(([id, n]) =>
+      `<div class="issue"><span>${esc(ISSUE_LABEL[id] || id)}</span><span class="hint">${n} of ${drives.length} drive${drives.length === 1 ? "" : "s"}</span></div>`).join("")
+    : drives.length ? `<p class="none">✓ No alerts in this period</p>` : "") +
+    (codes.length ? `<div class="sublabel">Trouble codes seen</div><p class="hint">${codes.map(c => `<b>${c}</b> ${esc(dtcInfo(c).title)}`).join("<br>")}</p>` : "");
+  drawHistChart(drives);
+  // drives (newest first)
+  $("driveList").innerHTML = drives.length ? [...drives].reverse().slice(0, 50).map(d => {
+    const start = d.t0 > 0 ? d.t0 : d.t ? d.t - (d.dur || 0) : 0;
+    const hs = isNum(d.hAvg) ? scoreState(d.hMin) : null;
+    const issues = (d.ids || []).map(id => ISSUE_LABEL[id] || id);
+    return `<div class="row"><div class="row-h"><b>${fmtWhen(start)}</b><span class="hint">#${d.d}${d.cut ? " · cut short (power lost)" : ""}</span></div>
+      <div class="row-m">${fmtDur(d.dur || 0)} · ${(d.km || 0).toFixed(1)} km${isNum(d.hAvg) ? ` · health ${d.hAvg} avg, ${d.hMin} lowest <span class="st ${hs[0]}">${hs[1]} ${hs[2]}</span>` : ""}</div>
+      ${issues.length || (d.codes || []).length ? `<div class="row-s">${esc([...issues, ...(d.codes || [])].join(" · "))}</div>` : ""}</div>`;
+  }).join("") : `<p class="hint">No drives ${histDays ? `in the last ${histDays} days` : "yet"}.</p>`;
+  // events (newest first)
+  $("eventList").innerHTML = events.length ? [...events].reverse().slice(0, 150).map(e => {
+    const [sev, txt] = eventText(e);
+    const ico = sev < 0 ? "•" : SEV_ICON[sev];
+    return `<div class="row ev ${sev > 0 ? "sev" + sev : ""}"><span class="ico" aria-hidden="true">${ico}</span><div><div>${esc(txt)}</div>
+      <div class="hint">${fmtWhen(e.t)}</div></div></div>`;
+  }).join("") : `<p class="hint">No events ${histDays ? `in the last ${histDays} days` : "yet"}.</p>`;
+  const linkNow = ble.up ? "over Bluetooth" : MODE === "local" && S.netUp ? "over the device's Wi-Fi" : "";
+  $("histFoot").textContent = `${h.ev.length} events and ${h.dr.length} drives copied from the device` +
+    (h.syncedAt ? `, last full download ${new Date(h.syncedAt).toLocaleString()}` : "") + ". " +
+    (linkNow ? `Connected ${linkNow}: new records arrive as they happen.` :
+     "Connect over Bluetooth (or the device's Wi-Fi) to download what happened while the app was closed; live events also come through the cloud.");
+}
+
+let histPts = [], histHover = null;
+function drawHistChart(drives) {
+  const svg = $("histChart"), tip = $("histTip");
+  const W = Math.max(200, svg.clientWidth), Hh = 170, PL = 34, PR = 10, PT = 10, PB = 22;
+  const pts = drives.filter(d => isNum(d.hAvg));
+  const x = i => pts.length < 2 ? (PL + W - PR) / 2 : PL + i / (pts.length - 1) * (W - PL - PR);
+  const y = v => PT + (1 - v / 100) * (Hh - PT - PB);
+  let s = "";
+  for (const v of [0, 25, 50, 75, 100])
+    s += `<line class="gridline" x1="${PL}" x2="${W - PR}" y1="${y(v)}" y2="${y(v)}"/><text class="axis" x="${PL - 6}" y="${y(v) + 4}" text-anchor="end">${v}</text>`;
+  if (!pts.length) s += `<text class="axis" x="${(PL + W) / 2}" y="${Hh / 2}" text-anchor="middle">no drives with health data in this period</text>`;
+  else {
+    const day = d => { const t = d.t0 > 0 ? d.t0 : d.t; return t ? new Date(t * 1000).toLocaleDateString([], { day: "numeric", month: "short" }) : `#${d.d}`; };
+    s += `<text class="axis" x="${PL}" y="${Hh - 5}" text-anchor="start">${day(pts[0])}</text>`;
+    if (pts.length > 1) s += `<text class="axis" x="${W - PR}" y="${Hh - 5}" text-anchor="end">${day(pts[pts.length - 1])}</text>`;
+    s += `<path d="${pts.map((d, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(d.hAvg).toFixed(1)}`).join("")}" fill="none" stroke="var(--series-1)" stroke-width="2" stroke-linejoin="round"/>`;
+    pts.forEach((d, i) => { s += `<circle cx="${x(i)}" cy="${y(d.hAvg)}" r="${i === histHover ? 6 : 4}" fill="var(--series-1)" stroke="var(--surface-1)" stroke-width="2"/>`; });
+  }
+  svg.setAttribute("viewBox", `0 0 ${W} ${Hh}`);
+  svg.innerHTML = s;
+  histPts = pts.map((d, i) => ({ d, x: x(i) }));
+  tip.style.display = "none";
+  if (histHover != null && pts[histHover]) {
+    const d = pts[histHover], start = d.t0 > 0 ? d.t0 : d.t ? d.t - d.dur : 0;
+    tip.textContent = `${fmtWhen(start)} · health ${d.hAvg} avg, ${d.hMin} lowest · ${(d.km || 0).toFixed(1)} km`;
+    tip.style.display = "block";
+    tip.style.left = Math.max(0, Math.min(x(histHover) - tip.offsetWidth / 2, W - tip.offsetWidth)) + "px";
+    tip.style.top = "36px";
+  }
+}
+{
+  const pick = e => {
+    const r = $("histChart").getBoundingClientRect(), px = e.clientX - r.left;
+    let best = null;
+    for (let i = 0; i < histPts.length; i++) if (best == null || Math.abs(histPts[i].x - px) < Math.abs(histPts[best].x - px)) best = i;
+    histHover = best; renderHistory();
+  };
+  $("histChart").addEventListener("pointermove", pick);
+  $("histChart").addEventListener("pointerdown", pick);
+  $("histChart").addEventListener("pointerleave", () => { histHover = null; renderHistory(); });
+}
+document.querySelectorAll("#histWin button").forEach(b => b.addEventListener("click", () => {
+  histDays = +b.dataset.days;
+  document.querySelectorAll("#histWin button").forEach(x => x.setAttribute("aria-checked", String(x === b)));
+  renderHistory();
+}));
+
 // ------------------------------------------------------------------ screen wake lock (dashboard use in the car)
 let wakeLock = null;
 async function updateWake() {
@@ -807,7 +1030,7 @@ function renderView() {
   if (currentView === "health") renderHealth();
   else if (currentView === "live") renderLive();
   else if (currentView === "codes") renderCodes();
-  else if (currentView === "trip") renderTrip();
+  else if (currentView === "history") { renderHistory(); renderTrip(); }
   else if (currentView === "settings") renderDiag();
   const showConnect = MODE !== "local" && !dataFresh() && !ble.device && (bleAvailable() || !settings.deviceId);
   $("connectCard").hidden = !showConnect;
@@ -854,6 +1077,7 @@ async function start() {
     $("deviceCard").hidden = true;
     log(`opened from the device ${dev.ap} (no internet needed)`);
     connectLocal();
+    localHistSync();
   } else {
     $("bleCard").hidden = !bleAvailable();
     if (!bleAvailable()) {
