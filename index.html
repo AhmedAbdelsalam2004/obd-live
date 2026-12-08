@@ -74,6 +74,12 @@
       <div class="card"><div class="label">Stored codes <span class="hint" id="storedWhen"></span></div><div id="storedList" class="codes"></div></div>
       <div class="card"><div class="label">Pending codes <span class="hint">seen once, being confirmed</span></div><div id="pendingList" class="codes"></div></div>
       <div class="card"><div class="label">Vehicle</div><dl class="diag" id="vehicle"></dl></div>
+      <div class="card" id="carCard"><div class="label">Car's own record <span class="hint">what the engine computer remembers</span></div>
+        <div id="carNote"></div><dl class="diag" id="carRec"></dl>
+        <div class="label rec-h">Permanent codes</div><p class="hint rec-hint">A scan tool can't erase these: the car does, once it has checked the repair.</p>
+        <div id="permList" class="codes"></div>
+        <div class="label rec-h">Freeze frame</div><p class="hint rec-hint" id="ffWhen"></p>
+        <div id="ffBox"></div></div>
       <p class="foot">Codes are read from every engine-related computer that answers, every 10 s. This app only reads codes;
         clearing them is left to a workshop (read-only by design).</p>
     </section>

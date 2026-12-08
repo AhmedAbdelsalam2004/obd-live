@@ -29,6 +29,9 @@ const LABELS = {
   volts: "Voltage", fuel: "Fuel level", runtime: "Engine run time", baro: "Barometric", ambient: "Outside air",
   stft: "Fuel trim (short)", ltft: "Fuel trim (long)",
 };
+// units of the values a freeze frame can hold (same keys as live data)
+const FF_UNIT = { rpm: "rpm", speed: "km/h", throttle: "%", load: "%", maf: "g/s", map: "kPa", timing: "°", coolant: "°C",
+  iat: "°C", volts: "V", stft: "%", ltft: "%" };
 const SUB_LABEL = { cool: "Cooling", chg: "Charging", fuel: "Fuel & air", ign: "Ignition & idle" };
 const FEAT_LABEL = { idle_rpm: "Idle speed", idle_rough: "Idle smoothness", idle_trim: "Fuel trim at idle",
   cruise_trim: "Fuel trim when cruising", volts: "Charging voltage", coolant: "Warm engine temperature" };
@@ -351,6 +354,43 @@ function renderCodes() {
   $("vehicle").innerHTML = rows.map(() => "<dt></dt><dd></dd>").join("");
   $("vehicle").querySelectorAll("dt").forEach((e, i) => (e.textContent = rows[i][0]));
   $("vehicle").querySelectorAll("dd").forEach((e, i) => (e.textContent = rows[i][1]));
+  renderCarRecord(book);
+}
+
+// The car's own record (PIDs A6, 31/4E/30, 21/4D, mode 0A, mode 02). Unsupported items are absent.
+function renderCarRecord(book) {
+  const c = S.car;
+  $("carCard").hidden = !c;
+  if (!c) return;
+  const dur = m => (m >= 120 ? `${Math.floor(m / 60)} h ${Math.round(m % 60)} min` : `${Math.round(m)} min`);
+  const has = k => k in c, val = k => (isNum(c[k]) ? c[k] : null);
+  const rows = [];
+  if (has("odo")) rows.push(["Odometer", val("odo") != null ? `${Math.round(c.odo).toLocaleString()} km` : "no reading"]);
+  const since = [];
+  if (val("clrkm") != null) since.push(`${c.clrkm.toLocaleString()} km`);
+  if (val("clrmin") != null) since.push(dur(c.clrmin));
+  if (val("warm") != null) since.push(`${c.warm} warm-up${c.warm === 1 ? "" : "s"}`);
+  if (since.length) rows.push(["Since codes were last cleared", since.join(" · ")]);
+  const mil = [];
+  if (val("milkm") != null) mil.push(`${c.milkm.toLocaleString()} km`);
+  if (val("milmin") != null) mil.push(dur(c.milmin));
+  if (mil.length) rows.push(["Driven with the check-engine light on", mil.join(" · ")]);
+  $("carRec").innerHTML = rows.map(() => "<dt></dt><dd></dd>").join("");
+  $("carRec").querySelectorAll("dt").forEach((e, i) => (e.textContent = rows[i][0]));
+  $("carRec").querySelectorAll("dd").forEach((e, i) => (e.textContent = rows[i][1]));
+  // Recently cleared: the car hasn't had time to re-test itself, so "no codes" means little yet
+  const recent = (val("clrkm") != null && c.clrkm < 100) || (val("warm") != null && c.warm < 10);
+  $("carNote").innerHTML = recent ? `<div class="carnote">Codes were cleared recently. Until the car has been driven
+    more (about 100 km and 10 warm-ups) its self-tests haven't all run again, so "no codes" doesn't yet mean "no faults".</div>` : "";
+  $("permList").innerHTML = "perm" in c ? codeRows(c.perm, book, "permanent") : `<p class="hint">Not reported by this car</p>`;
+  const ff = c.ff;
+  if (!ff) { $("ffBox").innerHTML = `<p class="hint">Not reported by this car</p>`; $("ffWhen").textContent = ""; return; }
+  if (!ff.dtc) { $("ffBox").innerHTML = `<p class="none">✓ None stored</p>`; $("ffWhen").textContent = ""; return; }
+  $("ffWhen").textContent = `Engine conditions at the moment ${ff.dtc} was set.`;
+  const fr = Object.entries(ff.v || {});
+  $("ffBox").innerHTML = `<dl class="diag">${fr.map(() => "<dt></dt><dd></dd>").join("")}</dl>`;
+  $("ffBox").querySelectorAll("dt").forEach((e, i) => (e.textContent = LABELS[fr[i][0]] || fr[i][0]));
+  $("ffBox").querySelectorAll("dd").forEach((e, i) => (e.textContent = `${+(+fr[i][1]).toFixed(2)} ${FF_UNIT[fr[i][0]] || ""}`.trim()));
 }
 function renderBadge() {
   const dtc = S.lastDtc, n = dtc ? (dtc.stored || []).length + (dtc.pending || []).length : 0;
@@ -503,7 +543,7 @@ function renderDiag() {
 // ------------------------------------------------------------------ incoming messages (all transports)
 function resetDeviceState() {
   Object.assign(S, { devStatus: null, cloudStatus: null, info: null, data: null, dataAt: 0, dataSrc: "", msgCount: 0,
-    lastLink: null, lastUp: null, lastDtc: null, lastDtcAt: 0, srcAt: { ble: 0, cloud: 0, local: 0 }, cloudDiag: undefined });
+    lastLink: null, lastUp: null, lastDtc: null, lastDtcAt: 0, car: null, carAt: 0, srcAt: { ble: 0, cloud: 0, local: 0 }, cloudDiag: undefined });
   for (const k in hist) delete hist[k];
   H = null;
   lastAlertsKey = "";
@@ -527,6 +567,9 @@ function handle(sub, j, src) {
     if (changed) { buildTiles(); log(`car supports: ${j.pids.map(p => p.key).join(", ")}${j.vin ? ` · VIN ${j.vin}` : ""}`); }
   } else if (sub === "hist") {
     histMerge(j);
+  } else if (sub === "car") {
+    S.car = j; S.carAt = Date.now();
+    if (!document.hidden && currentView === "codes") renderCodes();
   } else if (sub === "data") {
     const now = Date.now();
     S.srcAt[src] = now;
@@ -674,7 +717,7 @@ function bleChunk(dv) {
     bleDevice(m.p);
     // our clock for the device's records, then whatever history we don't have yet
     bleSend(`time\n${Math.floor(Date.now() / 1000)}`).then(() => bleSend(`hist\n${histLoad().last}`));
-  } else if (["status", "info", "data", "hist"].includes(m.t)) handle(m.t, m.p, "ble");
+  } else if (["status", "info", "data", "hist", "car"].includes(m.t)) handle(m.t, m.p, "ble");
 }
 
 function bleSend(text) {  // command without waiting for an answer
@@ -981,10 +1024,12 @@ function eventText(e) {
     }
     case "code": {
       const i = dtcInfo(e.c);
+      if (e.k === "permanent") return e.on ? [1, `${e.c} permanent code: ${i.title}`] : [0, `${e.c} permanent code erased by the car (repair verified)`];
       return e.on ? [e.k === "stored" ? 2 : 1, `${e.c} ${e.k === "stored" ? "stored" : "pending"}: ${i.title}`] : [0, `${e.c} no longer ${e.k === "stored" ? "stored" : "pending"}`];
     }
     case "mil": return e.on ? [2, `Check-engine light ON (${e.n} code${e.n === 1 ? "" : "s"})`] : [0, "Check-engine light off"];
     case "drive": return [-1, `Drive #${e.d} started`];
+    case "cleared": return [1, `Trouble codes were cleared (scan tool or battery disconnected)${e.km >= 0 ? `; ${e.km} km since the previous clear` : ""}`];
     case "ecu": return e.on ? [-1, "Car answering again"] : [-1, "Car stopped answering (ignition off?)"];
     case "trend": {
       const [title, text] = deviceAlertText({ id: "trend", sev: e.sev, v: e.d, x: e.f, eta: e.eta });

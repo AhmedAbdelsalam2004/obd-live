@@ -190,6 +190,11 @@ pre { margin: 0; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
 .code { border: 1px solid var(--border); border-left-width: 5px; border-radius: 10px; padding: 8px 10px; background: var(--surface-2); }
 .code.stored { border-left-color: var(--serious); }
 .code.pending { border-left-color: var(--warning); }
+.code.permanent { border-left-color: var(--text-secondary); }
+.label.rec-h { margin-top: 12px; }
+p.rec-hint { margin: 0 0 6px; }
+p.rec-hint:empty { display: none; }
+.carnote { border-left: 4px solid var(--warning); background: var(--surface-2); border-radius: 8px; padding: 6px 10px; margin: 4px 0 8px; font-size: 13px; }
 .code-h { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
 .code-h b { font: 600 16px ui-monospace, SFMono-Regular, Menlo, monospace; }
 .code .tag { font-size: 12px; color: var(--text-secondary); }
