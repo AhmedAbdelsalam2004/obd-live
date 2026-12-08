@@ -3,12 +3,11 @@
  * and trouble-code analysis are computed on the device (firmware diag.cpp).
  *
  * Ways to get data (all carry the same status/info/data payloads, see telemetry.h):
- *   ble    Bluetooth LE (Web Bluetooth, Chrome/Edge on Android, Windows, Linux). Phone keeps its
- *          own internet. Preferred whenever its data is fresh.
- *   cloud  MQTT over WebSocket, topics obdiot/<id>/# (watch from anywhere). The device id is
- *          filled in automatically by the first Bluetooth connection.
+ *   cloud  MQTT over WebSocket, topics obdiot/<id>/# (watch from anywhere, near or far).
  *   local  page served by the device itself (phone on its Wi-Fi "OBD-XXXXXX", http://192.168.4.1):
- *          WebSocket /ws. Fallback for browsers without Web Bluetooth.
+ *          WebSocket /ws. Works with no internet; device settings are changed here.
+ *   ble    Bluetooth LE (Web Bluetooth). OFF (USE_BLE): with Bluetooth on, the ESP32 had too little
+ *          RAM left for TLS to the cloud broker. The code stays for a board with more RAM.
  * Tabs: Health (home) · Live (gauges, tiles, trends) · Codes · Trip · Settings
  */
 "use strict";
@@ -38,7 +37,7 @@ const isNum = v => typeof v === "number" && isFinite(v);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
 // ------------------------------------------------------------------ settings
-const settings = Object.assign({ deviceId: "", broker: DEFAULT_BROKER, wake: true, bleName: "", pin: "" },
+const settings = Object.assign({ deviceId: "", broker: DEFAULT_BROKER, mqttUser: "", mqttPass: "", wake: true, bleName: "", pin: "" },
   JSON.parse(localStorage.getItem("obdlive.settings") || "{}"));
 const urlId = new URLSearchParams(location.search).get("id");
 if (urlId && /^[0-9a-f]{12}$/i.test(urlId)) settings.deviceId = urlId.toLowerCase();
@@ -469,12 +468,12 @@ function renderDiag() {
   const rows = [
     ["Data from", dataFresh() ? { ble: "Bluetooth", cloud: "cloud (MQTT)", local: "device Wi-Fi" }[S.dataSrc] : "—"],
     ...(MODE === "local" ? [["Device Wi-Fi", S.netUp ? "connected" : "disconnected"]]
-      : [["Bluetooth", !bleAvailable() ? "not available in this browser" : ble.up ? `connected (${ble.device.name})` : ble.device ? `${ble.connecting ? "connecting" : "waiting for"} ${ble.device.name}` : "not paired"],
+      : [...(USE_BLE ? [["Bluetooth", !bleAvailable() ? "not available in this browser" : ble.up ? `connected (${ble.device.name})` : ble.device ? `${ble.connecting ? "connecting" : "waiting for"} ${ble.device.name}` : "not paired"]] : []),
          ["Cloud", !settings.deviceId ? "no device ID yet" : S.netUp ? "connected to broker" : S.connecting ? "connecting…" : "disconnected"]]),
     ["Device ID", settings.deviceId || "—"],
     ["Device (cloud)", cs.online == null ? "unknown" : cs.online ? `online · ${cs.ip} · ${cs.rssi} dBm` : "offline"],
     ["Cloud upload", cloudText(S.devStatus)],
-    ["Phones nearby", ds.phones == null ? "—" : `${ds.phones} (${ds.ble ?? 0} via Bluetooth)`],
+    ["Phones nearby", ds.phones == null ? "—" : USE_BLE ? `${ds.phones} (${ds.ble ?? 0} via Bluetooth)` : `${ds.phones} on the device's Wi-Fi`],
     ["Firmware", ds.fw || cs.fw || "—"],
     ["ECU link", d.link || "—"],
     ["Supported", S.info ? S.info.pids.map(p => `${p.key} (${p.pid})`).join(", ") : "—"],
@@ -504,7 +503,7 @@ function renderDiag() {
 // ------------------------------------------------------------------ incoming messages (all transports)
 function resetDeviceState() {
   Object.assign(S, { devStatus: null, cloudStatus: null, info: null, data: null, dataAt: 0, dataSrc: "", msgCount: 0,
-    lastLink: null, lastUp: null, lastDtc: null, lastDtcAt: 0, srcAt: { ble: 0, cloud: 0, local: 0 } });
+    lastLink: null, lastUp: null, lastDtc: null, lastDtcAt: 0, srcAt: { ble: 0, cloud: 0, local: 0 }, cloudDiag: undefined });
   for (const k in hist) delete hist[k];
   H = null;
   lastAlertsKey = "";
@@ -533,6 +532,8 @@ function handle(sub, j, src) {
     S.srcAt[src] = now;
     if (src !== "ble" && fresh(S.srcAt.ble)) return;   // Bluetooth is fresher and faster: use it
     if (src === "cloud" && fresh(S.srcAt.local)) return;
+    // cloud messages leave out health/alerts while they haven't changed: keep the last ones
+    if (src === "cloud") { if ("diag" in j) S.cloudDiag = j.diag; else if (S.cloudDiag !== undefined) j.diag = S.cloudDiag; }
     if (S.dataSrc !== src) log(`data via ${{ ble: "Bluetooth", cloud: "cloud", local: "device Wi-Fi" }[src]}`);
     S.data = j; S.dataAt = now; S.dataSrc = src;
     if (j.dtc) { S.lastDtc = j.dtc; S.lastDtcAt = now; }
@@ -577,18 +578,33 @@ async function connectCloud() {
   const c = mqtt.connect(settings.broker, {
     clientId: "obdlive-" + Math.random().toString(16).slice(2, 10),
     reconnectPeriod: 3000, connectTimeout: 10000, keepalive: 30, clean: true,
+    ...(settings.mqttUser ? { username: settings.mqttUser, password: settings.mqttPass } : {}),
   });
   c.on("connect", () => {
     S.netUp = true; S.connecting = false; c.subscribe(`obdiot/${id}/#`); log("connected to broker");
     setTimeout(() => histRequestCloud(true), 1500);   // after the retained status says whether the device is online
+    sendWatch();
   });
   c.on("reconnect", () => { S.connecting = true; });
   c.on("close", () => { if (S.netUp) log("broker connection lost"); S.netUp = false; });
   c.on("offline", () => { S.connecting = false; });
-  c.on("error", e => log("broker error: " + e.message));
+  c.on("error", e => {
+    log("broker error: " + e.message);
+    if (/auth|Not authorized|Bad User Name/i.test(e.message)) { c.end(true); S.connecting = false; log("check the broker username and password in Settings"); }
+  });
   c.on("message", onMqttMessage);
   S.net = c;
 }
+
+// The device streams to the cloud every second only while someone is watching (free broker traffic
+// is limited); otherwise it sends one update a minute. Tell it we're watching every 20 s.
+function sendWatch() {
+  if (MODE !== "cloud" || !S.net || !S.netUp || !settings.deviceId || document.hidden) return;
+  if (ble.up && fresh(S.srcAt.ble)) return;    // Bluetooth already gives us everything
+  S.net.publish(`obdiot/${settings.deviceId}/cmd`, "watch");
+}
+setInterval(sendWatch, 20000);
+document.addEventListener("visibilitychange", sendWatch);
 
 // ------------------------------------------------------------------ local (page served by the device)
 function connectLocal() {
@@ -635,7 +651,8 @@ function loadScript(src) {
 // Device -> app: notifications of [header][text]; header bit 7 = last chunk, bits 0-6 = counter.
 const ble = { device: null, rx: null, up: false, connecting: false, parts: [], expect: null, dropped: 0,
               retryT: null, waiters: [] };
-const bleAvailable = () => !!(navigator.bluetooth && window.isSecureContext) && MODE !== "local";
+const USE_BLE = false;   // must match the firmware's USE_BLE (platformio.ini)
+const bleAvailable = () => USE_BLE && !!(navigator.bluetooth && window.isSecureContext) && MODE !== "local";
 const utf8 = new TextDecoder();
 
 function bleChunk(dv) {
@@ -1023,11 +1040,11 @@ function renderHistory() {
     return `<div class="row ev ${sev > 0 ? "sev" + sev : ""}"><span class="ico" aria-hidden="true">${ico}</span><div><div>${esc(txt)}</div>
       <div class="hint">${fmtWhen(e.t)}</div></div></div>`;
   }).join("") : `<p class="hint">No events ${histDays ? `in the last ${histDays} days` : "yet"}.</p>`;
-  const linkNow = ble.up ? "over Bluetooth" : MODE === "local" && S.netUp ? "over the device's Wi-Fi" : "";
+  const linkNow = ble.up ? "over Bluetooth" : MODE === "local" && S.netUp ? "over the device's Wi-Fi" : MODE === "cloud" && S.netUp ? "through the cloud" : "";
   $("histFoot").textContent = `${h.ev.length} events and ${h.dr.length} drives copied from the device` +
     (h.syncedAt ? `, last full download ${new Date(h.syncedAt).toLocaleString()}` : "") + ". " +
     (linkNow ? `Connected ${linkNow}: new records arrive as they happen.` :
-     "Connect over Bluetooth (or the device's Wi-Fi) to download what happened while the app was closed; live events also come through the cloud.");
+     "Not connected: what happens meanwhile stays on the device and is downloaded when the app connects again (cloud or the device's Wi-Fi).");
 }
 
 let histPts = [], histHover = null;
@@ -1121,6 +1138,8 @@ $("conn").addEventListener("click", () => show("settings"));
 function fillSettingsForm() {
   $("setId").value = settings.deviceId;
   $("setBroker").value = settings.broker;
+  $("setUser").value = settings.mqttUser;
+  $("setPass").value = settings.mqttPass;
   $("setWake").checked = settings.wake;
 }
 $("setSave").addEventListener("click", () => {
@@ -1129,8 +1148,9 @@ $("setSave").addEventListener("click", () => {
   if (id && !/^[0-9a-f]{12}$/.test(id)) { $("setErr").textContent = "The device ID is 12 characters, 0-9 and a-f."; return; }
   if (!/^wss?:\/\//.test(broker)) { $("setErr").textContent = "The broker URL must start with wss:// (or ws://)."; return; }
   $("setErr").textContent = "";
-  const changed = id !== settings.deviceId || broker !== settings.broker;
-  Object.assign(settings, { deviceId: id, broker, wake: $("setWake").checked });
+  const mqttUser = $("setUser").value.trim(), mqttPass = $("setPass").value;
+  const changed = id !== settings.deviceId || broker !== settings.broker || mqttUser !== settings.mqttUser || mqttPass !== settings.mqttPass;
+  Object.assign(settings, { deviceId: id, broker, mqttUser, mqttPass, wake: $("setWake").checked });
   saveSettings(); updateWake();
   if (changed) { log(id ? `device set to ${id}` : "device ID cleared"); resetDeviceState(); connectCloud(); }
   fillSettingsForm();
@@ -1153,8 +1173,10 @@ async function start() {
     $("bleCard").hidden = !bleAvailable();
     if (!bleAvailable()) {
       $("bleConnect1").hidden = true;
-      $("connectHint").textContent = "This browser has no Bluetooth (use Chrome or Edge on Android, Windows or Linux). " +
-        "To watch over the internet instead, enter the device ID in Settings.";
+      $("connectHint").textContent = USE_BLE ? "This browser has no Bluetooth (use Chrome or Edge on Android, Windows or Linux). " +
+        "To watch over the internet instead, enter the device ID in Settings." :
+        "Over the internet: enter the device ID and broker login in Settings. Near the car without internet: join the " +
+        "device's Wi-Fi (OBD-…) and open http://192.168.4.1.";
     }
     connectCloud();
     bleRestore();

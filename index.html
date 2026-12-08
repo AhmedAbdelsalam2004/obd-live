@@ -116,13 +116,19 @@
       </div>
       <div class="card" id="deviceCard">
         <div class="label">Watch over the internet</div>
-        <p class="hint">Filled in automatically after the first Bluetooth connection. The device uploads when it has a
-          Wi-Fi network with internet (set below while connected).</p>
+        <p class="hint">Works near the car and far away, whenever the device has internet (a saved Wi-Fi network). The
+          device ID is shown on the device's own page (Settings → Diagnostics) and printed at boot.</p>
         <label class="field">Device ID <span class="hint">12 hex characters, printed by the device at boot</span>
           <input id="setId" inputmode="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="e.g. a1b2c3d4e5f6">
         </label>
-        <label class="field">Broker (WebSocket URL)
+        <label class="field">Broker (WebSocket URL) <span class="hint">e.g. wss://xxxx.emqxsl.com:8084/mqtt</span>
           <input id="setBroker" autocomplete="off" autocapitalize="none" spellcheck="false">
+        </label>
+        <label class="field">Broker username <span class="hint">empty for a public broker</span>
+          <input id="setUser" autocomplete="off" autocapitalize="none" spellcheck="false">
+        </label>
+        <label class="field">Broker password <span class="hint">kept only on this phone</span>
+          <input id="setPass" type="password" autocomplete="off">
         </label>
         <label class="check"><input type="checkbox" id="setWake"> Keep screen on while the app is open</label>
         <button class="btn" id="setSave">Save and connect</button>
