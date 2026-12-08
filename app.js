@@ -240,7 +240,7 @@ function alertText(a) {
 let lastAlertsKey = "";
 function computeAlerts() {
   const A = [], add = (cls, ico, tag, title, text) => A.push({ cls, ico, tag, title, text });
-  const conn = (cls, title, text) => A.push({ conn: true, cls, ico: cls === "critical" ? "⛔" : "⚠️", tag: cls === "critical" ? "Critical" : "Connection", title, text });
+  const conn = (cls, title, text) => A.push({ conn: true, cls, ico: cls === "critical" ? "⛔" : cls === "advisory" ? "ℹ️" : "⚠️", tag: cls === "critical" ? "Critical" : cls === "advisory" ? "Info" : "Connection", title, text });
   const age = S.dataAt ? (Date.now() - S.dataAt) / 1000 : null;
   const d = S.data;
   if (dataFresh()) {
@@ -250,7 +250,8 @@ function computeAlerts() {
   } else if (!ble.up && !S.netUp) {
     if (settings.deviceId || ble.device) conn("warning", "Not connected", ble.device ? "Bluetooth out of range and no internet connection." : "Waiting for an internet connection…");
   } else if (!ble.up && S.cloudStatus && S.cloudStatus.online === false) {
-    conn("critical", "Device offline", "The OBD device lost power or its internet connection.");
+    if (S.cloudStatus.sleep) conn("advisory", "Car off", `The device is asleep to save the car's battery${isNum(S.cloudStatus.vbat) ? ` (${S.cloudStatus.vbat.toFixed(1)} V)` : ""}. It wakes up by itself when the engine starts.`);
+    else conn("critical", "Device offline", "The OBD device lost power or its internet connection.");
   } else if (age == null) {
     conn("warning", "Waiting for data", "Connected. No data from the device yet.");
   } else {
@@ -406,7 +407,7 @@ function renderConn() {
   if (dataFresh()) [cls, txt] = S.data.link !== "POLLING" ? ["bad", "No ECU"] : ["good", `Live · ${via}`];
   else if (!settings.deviceId && !ble.device && MODE !== "local") [cls, txt] = ["bad", "Not set up"];
   else if (!ble.up && !S.netUp) [cls, txt] = S.connecting || ble.connecting ? ["warn", "Connecting…"] : ["bad", "Offline"];
-  else if (!ble.up && S.cloudStatus && S.cloudStatus.online === false) [cls, txt] = ["bad", "Device offline"];
+  else if (!ble.up && S.cloudStatus && S.cloudStatus.online === false) [cls, txt] = S.cloudStatus.sleep ? ["warn", "Car off · asleep"] : ["bad", "Device offline"];
   else if (age == null) [cls, txt] = ["warn", "Waiting…"];
   else [cls, txt] = ["warn", "Delayed"];
   el.className = "conn " + cls;
@@ -556,7 +557,8 @@ function handle(sub, j, src) {
   if (sub === "status") {
     if (src === "cloud") {
       if (!S.cloudStatus || S.cloudStatus.online !== j.online) {
-        log(j.online ? `device online in the cloud (${j.rssi} dBm)` : "device went offline (cloud)");
+        log(j.online ? `device online in the cloud (${j.rssi} dBm${j.wake === "engine" ? ", woke up: engine started" : ""})`
+          : j.sleep ? `car off: device asleep${isNum(j.vbat) ? ` (battery ${j.vbat.toFixed(1)} V)` : ""}, wakes when the engine starts` : "device went offline (cloud)");
         if (j.online) setTimeout(() => histRequestCloud(true), 500);   // fetch what happened while it was offline
       }
       S.cloudStatus = j;

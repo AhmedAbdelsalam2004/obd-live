@@ -1,7 +1,7 @@
 // Service worker: caches the app shell so OBD Live opens instantly and without signal.
 // Live data never goes through here (MQTT runs over a WebSocket).
 // Bump VERSION whenever an app file changes, so phones pick up the new version.
-const VERSION = "obd-live-v10";
+const VERSION = "obd-live-v11";
 const SHELL = [
   "./",
   "index.html",
