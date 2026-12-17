@@ -72,11 +72,36 @@ function log(msg) {
 }
 
 // ------------------------------------------------------------------ trip
-const NEW_TRIP = () => ({ start: Date.now(), distKm: 0, movingS: 0, idleS: 0, maxSpeed: null, maxRpm: null, fuelStart: null, fuelNow: null });
+// A trip = one stretch of driving with this phone watching. It ends by itself when no data came
+// for TRIP_BREAK_MS (car switched off) or when a different car (or the bench simulator) shows up.
+const TRIP_BREAK_MS = 30 * 60 * 1000;
+const NEW_TRIP = () => ({ start: null, last: null, car: null, distKm: 0, movingS: 0, idleS: 0, maxSpeed: null, maxRpm: null, fuelStart: null, fuelNow: null });
 let trip = Object.assign(NEW_TRIP(), JSON.parse(localStorage.getItem("obdlive.trip") || "null") || {});
+if (trip.last == null) trip = NEW_TRIP();  // trips saved by older versions never ended: start clean
 let tripSavedAt = 0;
 
+function saveTrip() { localStorage.setItem("obdlive.trip", JSON.stringify(trip)); tripSavedAt = Date.now(); }
+
+function newTrip(why) {
+  trip = NEW_TRIP(); S.lastUp = null;
+  saveTrip();
+  log(`new trip started (${why})`);
+}
+
+// Car identity: the VIN if the car reports it, else the list of values it supports.
+function tripCarCheck(info) {
+  const key = info.vin || (info.pids || []).map(p => p.key).join(",");
+  if (!key) return;
+  if (trip.car && trip.car !== key && trip.start != null) newTrip("different car");
+  trip.car = key;
+}
+
 function updateTrip(d) {
+  const now = Date.now();
+  if (trip.last != null && now - trip.last > TRIP_BREAK_MS) newTrip("car was off for a while");
+  if (d.link && d.link !== "POLLING") return;  // no ECU: nothing to count
+  if (trip.start == null) trip.start = now;
+  trip.last = now;
   const up = isNum(d.up) ? d.up : null;
   const dt = up != null && S.lastUp != null ? up - S.lastUp : 0;
   if (up != null && (S.lastUp == null || up > S.lastUp)) S.lastUp = up;
@@ -95,7 +120,7 @@ function updateTrip(d) {
     }
     trip.fuelNow = d.fuel;
   }
-  if (Date.now() - tripSavedAt > 5000) { localStorage.setItem("obdlive.trip", JSON.stringify(trip)); tripSavedAt = Date.now(); }
+  if (now - tripSavedAt > 5000) saveTrip();
 }
 
 const hms = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = s % 60;
@@ -106,7 +131,7 @@ function renderTrip() {
   const avg = trip.movingS > 0 ? trip.distKm / (trip.movingS / 3600) : null;
   const fuelUsed = trip.fuelStart != null && trip.fuelNow != null ? Math.max(0, trip.fuelStart - trip.fuelNow) : null;
   const items = [
-    ["Trip time", hms((Date.now() - trip.start) / 1000), ""],
+    ["Trip time", trip.start == null ? "—" : hms((trip.last - trip.start) / 1000), ""],
     ["Moving", hms(trip.movingS), ""],
     ["Idling", hms(trip.idleS), ""],
     ["Average speed", avg == null ? "—" : avg.toFixed(0), "km/h"],
@@ -120,9 +145,8 @@ function renderTrip() {
 
 $("tripReset").addEventListener("click", () => {
   if (!confirm("Start a new trip? The current trip's numbers will be cleared.")) return;
-  trip = NEW_TRIP(); S.lastUp = null;
-  localStorage.setItem("obdlive.trip", JSON.stringify(trip));
-  log("new trip started"); renderTrip();
+  const car = trip.car;
+  newTrip("started by hand"); trip.car = car; renderTrip();
 });
 
 // ------------------------------------------------------------------ gauges
@@ -566,6 +590,7 @@ function handle(sub, j, src) {
   } else if (sub === "info") {
     const changed = JSON.stringify(j) !== JSON.stringify(S.info);
     S.info = j;
+    tripCarCheck(j);
     if (changed) { buildTiles(); log(`car supports: ${j.pids.map(p => p.key).join(", ")}${j.vin ? ` · VIN ${j.vin}` : ""}`); }
   } else if (sub === "hist") {
     histMerge(j);
